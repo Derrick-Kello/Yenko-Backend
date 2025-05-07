@@ -1,6 +1,6 @@
 const axios = require("axios");
 const { db } = require("../utils/firebase");
-const { sendReceiptEmail } = require("../utils/mailer");
+const { sendBookingConfirmationEmail } = require("../utils/sendBookingConfirmation");
 
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY;
 
@@ -35,7 +35,6 @@ const verifyPaystack = async (req, res) => {
     return res.status(500).json({ error: "Server error verifying payment." });
   }
 };
-
 
 const handleWebhook = async (req, res) => {
   const event = req.body;
@@ -72,7 +71,7 @@ const handleWebhook = async (req, res) => {
 
       await db.collection("bookings").doc(data.reference).set(bookingDetails);
 
-      // Update seat
+      // Update seat status
       const busRef = db.collection("buses").doc(busId);
       const busDoc = await busRef.get();
 
@@ -91,21 +90,20 @@ const handleWebhook = async (req, res) => {
         await busRef.update({ seats: updatedSeats });
       }
 
-      const htmlContent = `
-        <h2>🎟️ Booking Confirmed</h2>
-        <p><strong>Name:</strong> ${name}</p>
-        <p><strong>Email:</strong> ${email}</p>
-        <p><strong>Phone:</strong> ${phone}</p>
-        <p><strong>From:</strong> ${from}</p>
-        <p><strong>To:</strong> ${to}</p>
-        <p><strong>Departure:</strong> ${departureTime}</p>
-        <p><strong>Seat:</strong> ${seatId}</p>
-        <p><strong>Amount Paid:</strong> ₵${data.amount / 100}</p>
-        <p><strong>Reference:</strong> ${data.reference}</p>
-        <p><strong>Date:</strong> ${data.paid_at}</p>
-      `;
+      // Send confirmation email (with PDF + WhatsApp link)
+      await sendBookingConfirmationEmail({
+        name,
+        email,
+        phone,
+        from,
+        to,
+        departureTime,
+        seatId,
+        reference: data.reference,
+        amount: data.amount / 100,
+        paid_at: data.paid_at,
+      });
 
-      await sendReceiptEmail(email, "🎉 Booking Receipt - NextGenTransport", htmlContent);
     } catch (err) {
       console.error("Error handling webhook:", err.message);
     }
@@ -113,6 +111,5 @@ const handleWebhook = async (req, res) => {
 
   res.sendStatus(200);
 };
-
 
 module.exports = { verifyPaystack, handleWebhook };
