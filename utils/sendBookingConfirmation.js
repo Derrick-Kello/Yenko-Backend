@@ -113,7 +113,7 @@ async function generatePDFBuffer(booking) {
     currentY += fieldHeight + padding;
     
     // Amount Paid
-    fieldHeight = drawField("Amount Paid:", `₵${booking.amount}`, leftColX, currentY, 
+    fieldHeight = drawField("Amount Paid:", `GHC ${booking.amount}`, leftColX, currentY, 
                             leftLabelWidth, leftValueWidth);
     currentY += fieldHeight + padding;
     
@@ -139,11 +139,7 @@ async function generatePDFBuffer(booking) {
     fieldHeight = drawField("Seat:", booking.seatId, rightColX, currentY, 
                             rightLabelWidth, rightValueWidth);
     currentY += fieldHeight + padding;
-    
-    // Pickup Date (fixed typo from original code)
-    fieldHeight = drawField("Pickup Date:", booking.pickupDate, rightColX, currentY, 
-                            rightLabelWidth, rightValueWidth);
-    currentY += fieldHeight + padding;
+  
     
     // Payment Date
     fieldHeight = drawField("Payment Date:", booking.paid_at, rightColX, currentY, 
