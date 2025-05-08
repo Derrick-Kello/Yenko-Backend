@@ -25,6 +25,28 @@ async function generatePDFBuffer(booking) {
     doc.on("data", buffers.push.bind(buffers));
     doc.on("end", () => resolve(Buffer.concat(buffers)));
     
+    // Helper function to draw text with proper wrapping
+    function drawField(label, value, x, y, labelWidth, fieldWidth) {
+      doc.fontSize(12).fillColor(colors.gray).text(label, x, y, { width: labelWidth, align: 'left' });
+      
+      // Calculate the y position for the value - on the same line as label
+      const textY = y;
+      
+      // Draw the value with proper wrapping
+      doc.fontSize(12)
+         .fillColor(colors.black)
+         .text(value, x + labelWidth, textY, { 
+           width: fieldWidth,
+           align: 'left'
+         });
+      
+      // Return height of content for proper spacing
+      return Math.max(
+        doc.heightOfString(label, { width: labelWidth }),
+        doc.heightOfString(value, { width: fieldWidth })
+      );
+    }
+    
     // Header
     doc.rect(0, 0, doc.page.width, 120)
        .fill(colors.darkBlue);
@@ -59,52 +81,73 @@ async function generatePDFBuffer(booking) {
        .stroke(colors.lightBlue);
     
     // Customer Information Section
-    const startY = 250;
-    const lineHeight = 25;
+    let startY = 250;
+    const lineHeightBase = 25;
+    const padding = 10;
     
-    // Two-column layout for details
-    const leftCol = 50;
-    const rightCol = 300;
+    // Define columns with proper widths for better layout
+    const leftColX = 50;
+    const leftLabelWidth = 120;
+    const leftValueWidth = 180;
+    
+    const rightColX = 360;
+    const rightLabelWidth = 80;
+    const rightValueWidth = 105;
+    
+    // Left column - customer information
     let currentY = startY;
     
-    // Left column
-    doc.fontSize(12).fillColor(colors.gray).text("Customer Name:", leftCol, currentY);
-    doc.fontSize(12).fillColor(colors.black).text(booking.name, leftCol + 120, currentY);
-    currentY += lineHeight;
+    // Customer name
+    let fieldHeight = drawField("Customer Name:", booking.name, leftColX, currentY, 
+                                leftLabelWidth, leftValueWidth);
+    currentY += fieldHeight + padding;
     
-    doc.fontSize(12).fillColor(colors.gray).text("Email:", leftCol, currentY);
-    doc.fontSize(12).fillColor(colors.black).text(booking.email, leftCol + 120, currentY);
-    currentY += lineHeight;
+    // Email - potentially long field that needs wrapping
+    fieldHeight = drawField("Email:", booking.email, leftColX, currentY, 
+                            leftLabelWidth, leftValueWidth);
+    currentY += fieldHeight + padding;
     
-    doc.fontSize(12).fillColor(colors.gray).text("Phone:", leftCol, currentY);
-    doc.fontSize(12).fillColor(colors.black).text(booking.phone, leftCol + 120, currentY);
-    currentY += lineHeight;
+    // Phone
+    fieldHeight = drawField("Phone:", booking.phone, leftColX, currentY, 
+                            leftLabelWidth, leftValueWidth);
+    currentY += fieldHeight + padding;
     
-    doc.fontSize(12).fillColor(colors.gray).text("Amount Paid:", leftCol, currentY);
-    doc.fontSize(12).fillColor(colors.black).text(`₵${booking.amount}`, leftCol + 120, currentY);
-    currentY += lineHeight;
+    // Amount Paid
+    fieldHeight = drawField("Amount Paid:", `₵${booking.amount}`, leftColX, currentY, 
+                            leftLabelWidth, leftValueWidth);
+    currentY += fieldHeight + padding;
     
-    // Right column
+    // Right column - journey details
     currentY = startY;
     
-    doc.fontSize(12).fillColor(colors.gray).text("From:", rightCol, currentY);
-    doc.fontSize(12).fillColor(colors.black).text(booking.from, rightCol + 80, currentY);
-    currentY += lineHeight;
+    // From
+    fieldHeight = drawField("From:", booking.from, rightColX, currentY, 
+                            rightLabelWidth, rightValueWidth);
+    currentY += fieldHeight + padding;
     
-    doc.fontSize(12).fillColor(colors.gray).text("To:", rightCol, currentY);
-    doc.fontSize(12).fillColor(colors.black).text(booking.to, rightCol + 80, currentY);
-    currentY += lineHeight;
+    // To
+    fieldHeight = drawField("To:", booking.to, rightColX, currentY, 
+                            rightLabelWidth, rightValueWidth);
+    currentY += fieldHeight + padding;
     
-    doc.fontSize(12).fillColor(colors.gray).text("Departure:", rightCol, currentY);
-    doc.fontSize(12).fillColor(colors.black).text(booking.departureTime, rightCol + 80, currentY);
-    currentY += lineHeight;
+    // Departure
+    fieldHeight = drawField("Departure:", booking.departureTime, rightColX, currentY, 
+                            rightLabelWidth, rightValueWidth);
+    currentY += fieldHeight + padding;
     
-    doc.fontSize(12).fillColor(colors.gray).text("Seat:", rightCol, currentY);
-    doc.fontSize(12).fillColor(colors.black).text(booking.seatId, rightCol + 80, currentY);
-    currentY += lineHeight;
+    // Seat
+    fieldHeight = drawField("Seat:", booking.seatId, rightColX, currentY, 
+                            rightLabelWidth, rightValueWidth);
+    currentY += fieldHeight + padding;
     
-    doc.fontSize(12).fillColor(colors.gray).text("Date:", rightCol, currentY);
-    doc.fontSize(12).fillColor(colors.black).text(booking.paid_at, rightCol + 80, currentY);
+    // Pickup Date (fixed typo from original code)
+    fieldHeight = drawField("Pickup Date:", booking.pickupDate, rightColX, currentY, 
+                            rightLabelWidth, rightValueWidth);
+    currentY += fieldHeight + padding;
+    
+    // Payment Date
+    fieldHeight = drawField("Payment Date:", booking.paid_at, rightColX, currentY, 
+                            rightLabelWidth, rightValueWidth);
     
     // Footer
     const footerY = doc.page.height - 100;
@@ -257,7 +300,11 @@ const transporter = nodemailer.createTransport({
                 <td>${booking.to}</td>
               </tr>
               <tr>
-                <td><strong>Departure:</strong></td>
+                <td><strong>Departure Date:</strong></td>
+                <td>${booking.pickupDate}</td>
+              </tr>
+              <tr>
+                <td><strong>Departure Time:</strong></td>
                 <td>${booking.departureTime}</td>
               </tr>
               <tr>
