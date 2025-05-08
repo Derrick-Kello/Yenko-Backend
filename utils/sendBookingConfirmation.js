@@ -125,13 +125,13 @@ async function generatePDFBuffer(booking) {
 }
 
 async function sendBookingConfirmationEmail(email, subject, booking) {
-  const transporter = nodemailer.createTransport({
-    service: "Gmail",
-    auth: {
-      user: process.env.EMAIL_USER,
-      pass: process.env.EMAIL_PASS,
-    },
-  });
+const transporter = nodemailer.createTransport({
+  service: "Gmail",
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS,
+  },
+});
   
   const groupLink = getGroupLink(booking.from, booking.to);
   

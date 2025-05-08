@@ -91,7 +91,10 @@ const handleWebhook = async (req, res) => {
       }
 
       // Send confirmation email (with PDF + WhatsApp link)
-      await sendBookingConfirmationEmail({
+      await sendBookingConfirmationEmail(
+        email,
+        "Your NextGenTransport Booking Confirmation",
+        {
         name,
         email,
         phone,
