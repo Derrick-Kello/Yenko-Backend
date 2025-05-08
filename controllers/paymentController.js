@@ -101,7 +101,6 @@ const handleWebhook = async (req, res) => {
         from,
         to,
         departureTime,
-        pickupDate,
         seatId,
         reference: data.reference,
         amount: data.amount / 100,

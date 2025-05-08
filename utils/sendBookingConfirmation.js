@@ -299,10 +299,7 @@ const transporter = nodemailer.createTransport({
                 <td><strong>To:</strong></td>
                 <td>${booking.to}</td>
               </tr>
-              <tr>
-                <td><strong>Departure Date:</strong></td>
-                <td>${booking.pickupDate}</td>
-              </tr>
+
               <tr>
                 <td><strong>Departure Time:</strong></td>
                 <td>${booking.departureTime}</td>
