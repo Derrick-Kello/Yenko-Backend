@@ -9,6 +9,10 @@ const groupLinks = {
     "Tamale - Kumasi KNUST Campus": "https://chat.whatsapp.com/FIxKocNEEHY9j4ebygc4eA",
     "Kumasi KNUST Campus - Accra - Madina": "https://chat.whatsapp.com/Ca2aBZkUPshAl2pvbh39he",
     "Accra - Madina - Kumasi KNUST Campus": "https://chat.whatsapp.com/Ca2aBZkUPshAl2pvbh39he",
+    "Accra - Circle - Obuasi KNUST Campus": "https://chat.whatsapp.com/BqXyHEICwwP7XxEhco0U6E",
+    "Obuasi KNUST Campus - Accra - Circle": "https://chat.whatsapp.com/BqXyHEICwwP7XxEhco0U6E",
+    "Kumasi - Asafo - Obuasi KNUST Campus": "https://chat.whatsapp.com/KBxsKyliEstJBjbAacAzdZ",
+    "Obuasi KNUST Campus - Kumasi - Asafo": "https://chat.whatsapp.com/KBxsKyliEstJBjbAacAzdZ",
   };
   
   function getGroupLink(from, to) {
