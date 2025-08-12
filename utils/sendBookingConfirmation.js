@@ -323,7 +323,7 @@ const transporter = nodemailer.createTransport({
               : ""
           }
           
-          <p>If you have any questions regarding your trip, please contact our customer service at <a href="mailto:support@nextgentransport.com">support@nextgentransport.com</a> or call us at +233-XX-XXX-XXXX.</p>
+          <p>If you have any questions regarding your trip, please contact our customer service at <a href="mailto:support@nextgentransport.com">support@nextgentransport.com</a> or call us at +233 53 396 5429.</p>
           
           <p>We look forward to welcoming you aboard!</p>
           
