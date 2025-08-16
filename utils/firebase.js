@@ -3,7 +3,7 @@ const serviceAccount = require("../firebase-adminsdk.json");
 
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount),
-  databaseURL: "https://<your-project-id>.firebaseio.com",
+  databaseURL: "https://yenko-travels-84d6b.firebaseio.com",
 });
 
 const db = admin.firestore();
