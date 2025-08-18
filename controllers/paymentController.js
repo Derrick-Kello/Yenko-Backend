@@ -1,4 +1,5 @@
 const axios = require("axios");
+const crypto = require("crypto");
 const { db } = require("../utils/firebase");
 const { sendBookingConfirmationEmail } = require("../utils/sendBookingConfirmation");
 
@@ -37,27 +38,49 @@ const verifyPaystack = async (req, res) => {
 };
 
 const handleWebhook = async (req, res) => {
-  const event = req.body;
+  try {
+    // Verify webhook signature for security
+    const hash = crypto.createHmac('sha512', PAYSTACK_SECRET_KEY).update(JSON.stringify(req.body)).digest('hex');
+    if (hash !== req.headers['x-paystack-signature']) {
+      console.log('Invalid webhook signature');
+      return res.sendStatus(400);
+    }
 
-  if (event.event === "charge.success") {
-    const data = event.data;
-    const {
-      busId,
-      seatId,
-      name,
-      email,
-      phone,
-      from,
-      to,
-      departureTime
-    } = data.metadata;
+    const event = req.body;
+    console.log('Webhook event received:', event.event);
 
-    try {
+    if (event.event === "charge.success") {
+      const data = event.data;
+      console.log('Payment data:', data);
+      
+      // Extract metadata with proper fallbacks
+      const metadata = data.metadata || {};
+      const {
+        busId,
+        seatId,
+        seatNumber,
+        name,
+        email,
+        phone,
+        from,
+        to,
+        departureTime
+      } = metadata;
+
+      // Validate required fields
+      if (!busId || !seatId || !name || !email) {
+        console.error('Missing required metadata:', metadata);
+        return res.status(400).json({ error: 'Missing required booking data' });
+      }
+
+      console.log('Processing booking for:', { name, email, busId, seatId });
+
       const bookingDetails = {
-        email: data.customer.email,
+        email: data.customer?.email || email, // Use customer email or fallback to metadata
         name,
         phone,
-        amount: data.amount / 100,
+        seatNumber,
+        amount: data.amount / 100, // Convert from kobo to GHS
         reference: data.reference,
         status: data.status,
         paid_at: data.paid_at,
@@ -67,52 +90,84 @@ const handleWebhook = async (req, res) => {
         busId,
         seatId,
         createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
       };
 
+      console.log('Saving booking details:', bookingDetails);
+
+      // Save booking to Firestore
       await db.collection("bookings").doc(data.reference).set(bookingDetails);
+      console.log('Booking saved to Firestore');
 
-      // Update seat status
-      const busRef = db.collection("buses").doc(busId);
-      const busDoc = await busRef.get();
+      // Update seat status in bus document
+      try {
+        const busRef = db.collection("buses").doc(busId);
+        const busDoc = await busRef.get();
 
-      if (busDoc.exists) {
-        const updatedSeats = busDoc.data().seats.map((seat) => {
-          if (seat.id === seatId) {
-            return {
-              ...seat,
-              status: "booked",
-              bookedBy: name,
-            };
-          }
-          return seat;
-        });
+        if (busDoc.exists) {
+          const busData = busDoc.data();
+          const updatedSeats = busData.seats.map((seat) => {
+            if (seat.id === seatId) {
+              return {
+                ...seat,
+                status: "booked",
+                bookedBy: name,
+                bookedAt: new Date().toISOString(),
+                reference: data.reference,
+              };
+            }
+            return seat;
+          });
 
-        await busRef.update({ seats: updatedSeats });
+          await busRef.update({ 
+            seats: updatedSeats,
+            updatedAt: new Date().toISOString()
+          });
+          console.log('Seat status updated');
+        } else {
+          console.error('Bus document not found:', busId);
+        }
+      } catch (seatUpdateError) {
+        console.error('Error updating seat status:', seatUpdateError.message);
+        // Continue with email sending even if seat update fails
       }
 
-      // Send confirmation email (with PDF + WhatsApp link)
-      await sendBookingConfirmationEmail(
-        email,
-        "Your NextGenTransport Booking Confirmation",
-        {
-        name,
-        email,
-        phone,
-        from,
-        to,
-        departureTime,
-        seatId,
-        reference: data.reference,
-        amount: data.amount / 100,
-        paid_at: data.paid_at,
-      });
+      // Send confirmation email
+      try {
+        await sendBookingConfirmationEmail(
+          bookingDetails.email,
+          "Your NextGenTransport Booking Confirmation",
+          {
+            name,
+            email: bookingDetails.email,
+            phone,
+            from,
+            to,
+            departureTime,
+            seatNumber,
+            seatId,
+            reference: data.reference,
+            amount: data.amount / 100,
+            paid_at: data.paid_at,
+          }
+        );
+        console.log('Confirmation email sent');
+      } catch (emailError) {
+        console.error('Error sending confirmation email:', emailError.message);
+        // Don't fail the webhook if email fails
+      }
 
-    } catch (err) {
-      console.error("Error handling webhook:", err.message);
+      console.log('Webhook processing completed successfully');
+    } else {
+      console.log('Webhook event not handled:', event.event);
     }
-  }
 
-  res.sendStatus(200);
+    res.sendStatus(200);
+  } catch (error) {
+    console.error("Error handling webhook:", error.message);
+    console.error("Full error:", error);
+    res.sendStatus(500); // Return 500 so Paystack will retry
+  }
 };
 
 module.exports = { verifyPaystack, handleWebhook };
