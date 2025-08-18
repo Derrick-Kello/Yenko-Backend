@@ -10,7 +10,7 @@ const transporter = nodemailer.createTransport({
 
 const sendReceiptEmail = async (to, subject, htmlContent) => {
   await transporter.sendMail({
-    from: `"NextGenTransport" <${process.env.EMAIL_USER}>`,
+    from: `"Yenko FIE TRANSPORT" <${process.env.EMAIL_USER}>`,
     to,
     subject,
     html: htmlContent,
