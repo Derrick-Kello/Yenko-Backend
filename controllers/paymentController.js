@@ -5,7 +5,7 @@ const { sendBookingConfirmationEmail } = require("../utils/sendBookingConfirmati
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY;
 
 const verifyPaystack = async (req, res) => {
-  const { reference } = req.body;
+  const { reference, bookingData } = req.body;
 
   try {
     const response = await axios.get(`https://api.paystack.co/transaction/verify/${reference}`, {
@@ -17,6 +17,48 @@ const verifyPaystack = async (req, res) => {
     const data = response.data.data;
 
     if (data.status === "success") {
+      // Save booking to Firestore immediately on verify (merge so webhook doesn't overwrite)
+      // This ensures the dashboard sees the booking even if the webhook is delayed or fails
+      if (bookingData) {
+        try {
+          const { from, to, bus, seat, passengerDetails } = bookingData;
+
+          // Save booking document
+          await db.collection("bookings").doc(reference).set({
+            reference,
+            email: passengerDetails?.email || data.customer?.email || "",
+            name: passengerDetails?.name || "",
+            phone: passengerDetails?.phone || "",
+            from: from || "",
+            to: to || "",
+            busId: bus?.id || "",
+            seatId: seat?.id || "",
+            seatNumber: seat?.number || null,
+            departureTime: bus?.departureTime || "",
+            amount: data.amount / 100,
+            status: data.status,
+            paid_at: data.paid_at,
+            createdAt: new Date().toISOString(),
+          }, { merge: true });
+
+          // Mark seat as booked on the bus document immediately
+          if (bus?.id && seat?.id) {
+            const busRef = db.collection("buses").doc(bus.id);
+            const busDoc = await busRef.get();
+            if (busDoc.exists) {
+              const updatedSeats = busDoc.data().seats.map((s) =>
+                s.id === seat.id
+                  ? { ...s, status: "booked", bookedBy: passengerDetails?.name || "" }
+                  : s
+              );
+              await busRef.update({ seats: updatedSeats });
+            }
+          }
+        } catch (dbErr) {
+          console.error("Error saving booking on verify:", dbErr.message);
+        }
+      }
+
       return res.status(200).json({
         success: true,
         message: "Payment verified successfully.",
@@ -44,6 +86,7 @@ const handleWebhook = async (req, res) => {
     const {
       busId,
       seatId,
+      seatNumber,
       name,
       email,
       phone,
@@ -66,10 +109,11 @@ const handleWebhook = async (req, res) => {
         departureTime,
         busId,
         seatId,
+        seatNumber: seatNumber || null,
         createdAt: new Date().toISOString(),
       };
 
-      await db.collection("bookings").doc(data.reference).set(bookingDetails);
+      await db.collection("bookings").doc(data.reference).set(bookingDetails, { merge: true });
 
       // Update seat status
       const busRef = db.collection("buses").doc(busId);
