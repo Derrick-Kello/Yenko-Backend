@@ -1,10 +1,10 @@
 const axios = require("axios");
-const { db } = require("../utils/firebase");
+const { supabase } = require("../utils/supabase");
 const cloudinary = require("../utils/cloudinary");
 
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY;
 
-// ─── Image Upload ────────────────────────────────────────────────────────────
+// ─── Image Upload ─────────────────────────────────────────────────────────────
 
 const uploadImage = async (req, res) => {
   try {
@@ -12,16 +12,14 @@ const uploadImage = async (req, res) => {
       return res.status(400).json({ error: "No image file provided." });
     }
 
-    // Upload buffer to Cloudinary
-    const result = await new Promise((resolve, reject) => {
-      const stream = cloudinary.uploader.upload_stream(
-        { folder: "unigo-storage-items", resource_type: "image" },
-        (error, result) => {
-          if (error) return reject(error);
-          resolve(result);
-        }
-      );
-      stream.end(req.file.buffer);
+    // Convert buffer to base64 data URI — more reliable than upload_stream
+    const b64 = req.file.buffer.toString("base64");
+    const dataUri = `data:${req.file.mimetype};base64,${b64}`;
+
+    const result = await cloudinary.uploader.upload(dataUri, {
+      folder: "unigo-storage-items",
+      resource_type: "image",
+      timeout: 60000,
     });
 
     return res.status(200).json({
@@ -29,8 +27,8 @@ const uploadImage = async (req, res) => {
       publicId: result.public_id,
     });
   } catch (error) {
-    console.error("Cloudinary upload error:", error.message);
-    return res.status(500).json({ error: "Failed to upload image." });
+    console.error("Cloudinary upload error:", error);
+    return res.status(500).json({ error: "Failed to upload image.", detail: error.message });
   }
 };
 
@@ -61,9 +59,7 @@ const verifyStoragePayment = async (req, res) => {
   try {
     const response = await axios.get(
       `https://api.paystack.co/transaction/verify/${reference}`,
-      {
-        headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY}` },
-      }
+      { headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY}` } }
     );
 
     const data = response.data.data;
@@ -74,33 +70,24 @@ const verifyStoragePayment = async (req, res) => {
 
     if (bookingData) {
       try {
-        const {
-          studentName,
-          email,
-          phone,
-          items,
-          startDate,
-          totalAmount,
-          transportRef,
-        } = bookingData;
+        const { studentName, email, phone, items, startDate, totalAmount, transportRef } =
+          bookingData;
 
-        await db.collection("storageBookings").doc(reference).set(
-          {
-            reference,
-            studentName: studentName || "",
-            email: email || data.customer?.email || "",
-            phone: phone || "",
-            items: items || [],
-            startDate: startDate || new Date().toISOString(),
-            totalAmount: data.amount / 100,
-            status: "confirmed",
-            transportRef: transportRef || null,
-            hasTransport: !!transportRef,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          },
-          { merge: true }
-        );
+        await supabase.from("storage_bookings").upsert({
+          id: reference,
+          reference,
+          student_name: studentName || "",
+          email: email || data.customer?.email || "",
+          phone: phone || "",
+          items: items || [],
+          start_date: startDate || new Date().toISOString(),
+          total_amount: data.amount / 100,
+          status: "confirmed",
+          transport_ref: transportRef || null,
+          has_transport: !!transportRef,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        });
       } catch (dbErr) {
         console.error("Error saving storage booking:", dbErr.message);
       }
@@ -134,10 +121,12 @@ const updateStorageBookingStatus = async (req, res) => {
   }
 
   try {
-    await db.collection("storageBookings").doc(id).update({
-      status,
-      updatedAt: new Date().toISOString(),
-    });
+    const { error } = await supabase
+      .from("storage_bookings")
+      .update({ status, updated_at: new Date().toISOString() })
+      .eq("id", id);
+
+    if (error) throw error;
     return res.status(200).json({ success: true });
   } catch (error) {
     console.error("Error updating storage booking status:", error.message);

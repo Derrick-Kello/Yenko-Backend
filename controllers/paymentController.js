@@ -1,5 +1,5 @@
 const axios = require("axios");
-const { db } = require("../utils/firebase");
+const { supabase } = require("../utils/supabase");
 const { sendBookingConfirmationEmail } = require("../utils/sendBookingConfirmation");
 
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY;
@@ -8,50 +8,54 @@ const verifyPaystack = async (req, res) => {
   const { reference, bookingData } = req.body;
 
   try {
-    const response = await axios.get(`https://api.paystack.co/transaction/verify/${reference}`, {
-      headers: {
-        Authorization: `Bearer ${PAYSTACK_SECRET_KEY}`,
-      },
-    });
+    const response = await axios.get(
+      `https://api.paystack.co/transaction/verify/${reference}`,
+      { headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY}` } }
+    );
 
     const data = response.data.data;
 
     if (data.status === "success") {
-      // Save booking to Firestore immediately on verify (merge so webhook doesn't overwrite)
-      // This ensures the dashboard sees the booking even if the webhook is delayed or fails
       if (bookingData) {
         try {
-          const { from, to, bus, seat, passengerDetails } = bookingData;
+          const { from, to, bus, seat, passengerDetails, promoCode, discount } = bookingData;
 
-          // Save booking document
-          await db.collection("bookings").doc(reference).set({
+          // Upsert booking row
+          await supabase.from("bookings").upsert({
+            id: reference,
             reference,
             email: passengerDetails?.email || data.customer?.email || "",
             name: passengerDetails?.name || "",
             phone: passengerDetails?.phone || "",
-            from: from || "",
-            to: to || "",
-            busId: bus?.id || "",
-            seatId: seat?.id || "",
-            seatNumber: seat?.number || null,
-            departureTime: bus?.departureTime || "",
+            from_location: from || "",
+            to_location: to || "",
+            bus_id: bus?.id || "",
+            seat_id: seat?.id || "",
+            seat_number: seat?.number || null,
+            departure_time: bus?.departureTime || "",
             amount: data.amount / 100,
+            promo_code: promoCode || null,
+            discount: discount || null,
             status: data.status,
             paid_at: data.paid_at,
-            createdAt: new Date().toISOString(),
-          }, { merge: true });
+            created_at: new Date().toISOString(),
+          });
 
-          // Mark seat as booked on the bus document immediately
+          // Mark seat as booked
           if (bus?.id && seat?.id) {
-            const busRef = db.collection("buses").doc(bus.id);
-            const busDoc = await busRef.get();
-            if (busDoc.exists) {
-              const updatedSeats = busDoc.data().seats.map((s) =>
+            const { data: busRow } = await supabase
+              .from("buses")
+              .select("seats")
+              .eq("id", bus.id)
+              .single();
+
+            if (busRow) {
+              const updatedSeats = busRow.seats.map((s) =>
                 s.id === seat.id
                   ? { ...s, status: "booked", bookedBy: passengerDetails?.name || "" }
                   : s
               );
-              await busRef.update({ seats: updatedSeats });
+              await supabase.from("buses").update({ seats: updatedSeats }).eq("id", bus.id);
             }
           }
         } catch (dbErr) {
@@ -83,74 +87,53 @@ const handleWebhook = async (req, res) => {
 
   if (event.event === "charge.success") {
     const data = event.data;
-    const {
-      busId,
-      seatId,
-      seatNumber,
-      name,
-      email,
-      phone,
-      from,
-      to,
-      departureTime
-    } = data.metadata;
+    const { busId, seatId, seatNumber, name, email, phone, from, to, departureTime } =
+      data.metadata;
 
     try {
-      const bookingDetails = {
+      // Upsert booking — safe to run even if verifyPaystack already wrote it
+      await supabase.from("bookings").upsert({
+        id: data.reference,
+        reference: data.reference,
         email: data.customer.email,
         name,
         phone,
         amount: data.amount / 100,
-        reference: data.reference,
+        from_location: from,
+        to_location: to,
+        departure_time: departureTime,
+        bus_id: busId,
+        seat_id: seatId,
+        seat_number: seatNumber || null,
         status: data.status,
         paid_at: data.paid_at,
-        from,
-        to,
-        departureTime,
-        busId,
-        seatId,
-        seatNumber: seatNumber || null,
-        createdAt: new Date().toISOString(),
-      };
+        created_at: new Date().toISOString(),
+      });
 
-      await db.collection("bookings").doc(data.reference).set(bookingDetails, { merge: true });
+      // Only update the seat if it hasn't been marked booked yet
+      // (verifyPaystack may have already done this — avoid double realtime trigger)
+      const { data: busRow } = await supabase
+        .from("buses")
+        .select("seats")
+        .eq("id", busId)
+        .single();
 
-      // Update seat status
-      const busRef = db.collection("buses").doc(busId);
-      const busDoc = await busRef.get();
-
-      if (busDoc.exists) {
-        const updatedSeats = busDoc.data().seats.map((seat) => {
-          if (seat.id === seatId) {
-            return {
-              ...seat,
-              status: "booked",
-              bookedBy: name,
-            };
-          }
-          return seat;
-        });
-
-        await busRef.update({ seats: updatedSeats });
+      if (busRow) {
+        const targetSeat = busRow.seats.find((s) => s.id === seatId);
+        if (targetSeat && targetSeat.status !== "booked") {
+          const updatedSeats = busRow.seats.map((seat) =>
+            seat.id === seatId ? { ...seat, status: "booked", bookedBy: name } : seat
+          );
+          await supabase.from("buses").update({ seats: updatedSeats }).eq("id", busId);
+        }
       }
 
-      // Send confirmation email (with PDF + WhatsApp link)
+      // Send confirmation email
       await sendBookingConfirmationEmail(
         email,
         "Your NextGenTransport Booking Confirmation",
-        {
-        name,
-        email,
-        phone,
-        from,
-        to,
-        departureTime,
-        seatId,
-        reference: data.reference,
-        amount: data.amount / 100,
-        paid_at: data.paid_at,
-      });
-
+        { name, email, phone, from, to, departureTime, seatId, reference: data.reference, amount: data.amount / 100, paid_at: data.paid_at }
+      );
     } catch (err) {
       console.error("Error handling webhook:", err.message);
     }
