@@ -1,8 +1,15 @@
 const express = require("express");
 const router = express.Router();
-const { verifyPaystack, handleWebhook } = require("../controllers/paymentController");
+const {
+  initiatePayment,
+  handleCallback,
+  getPaymentStatus,
+  getTransactionStatus,
+} = require("../controllers/paymentController");
 
-router.post("/verify", verifyPaystack);
-router.post("/webhook", handleWebhook);
+router.post("/initiate", initiatePayment);
+router.post("/callback", handleCallback);
+router.get("/status/:reference", getPaymentStatus);
+router.get("/transaction-status/:reference", getTransactionStatus);
 
 module.exports = router;

@@ -3,7 +3,9 @@ const multer = require("multer");
 const {
   uploadImage,
   deleteImage,
-  verifyStoragePayment,
+  initiateStoragePayment,
+  handleStorageCallback,
+  getStoragePaymentStatus,
   updateStorageBookingStatus,
 } = require("../controllers/storageController");
 
@@ -23,7 +25,9 @@ const upload = multer({
 
 router.post("/upload-image", upload.single("image"), uploadImage);
 router.post("/delete-image", deleteImage);
-router.post("/verify-payment", verifyStoragePayment);
+router.post("/initiate-payment", initiateStoragePayment);
+router.post("/payment-callback", handleStorageCallback);
+router.get("/payment-status/:reference", getStoragePaymentStatus);
 router.patch("/bookings/:id/status", updateStorageBookingStatus);
 
 module.exports = router;
