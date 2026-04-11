@@ -1,14 +1,63 @@
-require("dotenv").config();
+const path = require("path");
+require("dotenv").config({ path: path.join(__dirname, ".env") });
 const express = require("express");
 const cors = require("cors");
 const bodyParser = require("body-parser");
+const paymentController = require("./controllers/paymentController");
+const storageController = require("./controllers/storageController");
 const paymentRoutes = require("./routes/paymentRoutes");
 const busRoutes = require("./routes/busRoutes");
 const storageRoutes = require("./routes/storageRoutes");
 
 const app = express();
+app.set("trust proxy", 1);
 
 app.use(cors());
+
+const hubtelRawBodyParser = bodyParser.raw({ type: () => true, limit: "5mb" });
+
+function parseHubtelWebhookPayload(req, res, next) {
+  const buf = req.body;
+  let event = {};
+  if (Buffer.isBuffer(buf) && buf.length) {
+    const s = buf.toString("utf8").trim();
+    if ((s.startsWith("{") && s.endsWith("}")) || (s.startsWith("[") && s.endsWith("]"))) {
+      try {
+        event = JSON.parse(s);
+      } catch (e) {
+        console.warn("Hubtel webhook: JSON parse failed:", e.message);
+      }
+    } else {
+      try {
+        event = Object.fromEntries(new URLSearchParams(s));
+      } catch {
+        try {
+          event = require("querystring").parse(s);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  } else if (buf && typeof buf === "object" && !Buffer.isBuffer(buf)) {
+    event = { ...buf };
+  }
+  if (req.query && typeof req.query === "object") {
+    for (const k of Object.keys(req.query)) {
+      if (!(k in event)) event[k] = req.query[k];
+    }
+  }
+  req.body = event;
+  next();
+}
+
+app.post("/api/payment/callback", hubtelRawBodyParser, parseHubtelWebhookPayload, paymentController.handleCallback);
+app.post(
+  "/api/storage/payment-callback",
+  hubtelRawBodyParser,
+  parseHubtelWebhookPayload,
+  storageController.handleStorageCallback
+);
+
 app.use(bodyParser.json({ limit: "20mb" }));
 app.use(bodyParser.urlencoded({ extended: false, limit: "20mb" }));
 

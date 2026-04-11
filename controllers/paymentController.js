@@ -1,11 +1,28 @@
 const axios = require("axios");
 const { supabase } = require("../utils/supabase");
 const { sendBookingConfirmationEmail } = require("../utils/sendBookingConfirmation");
+const {
+  getHubtelAuth,
+  getHubtelAuthSource,
+  getHubtelMerchantAccountNumber,
+  getHubtelInitiateUrl,
+  formatHubtelErrorBody,
+  interpretHubtelInitiateResponse,
+  resolveHubtelPaidTransactionRecord,
+  readHubtelTransactionAmount,
+  hubtelTransactionStatusQueryParams,
+  HUBTEL_401_TROUBLESHOOTING,
+  isHubtelCallbackUnreachableFromInternet,
+} = require("../utils/hubtelConfig");
 
-// ── Hardcoded for testing — replace with your real Hubtel credentials ────────
-const HUBTEL_AUTH = "Basic a29KelY2Njo3YjRlY2FlNzQxODc0ZjQ2YTVkMDVlNTEyZTZhOGE2Nw==";
-const HUBTEL_MERCHANT_ACCOUNT_NUMBER = "2038533";
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
+
+/** Public URL Hubtel POSTs to when payment completes. Must be reachable from the internet (use ngrok locally). */
+const getPaymentCallbackUrl = (req) => {
+  const explicit = process.env.HUBTEL_CALLBACK_URL;
+  if (explicit) return explicit.replace(/\/$/, "");
+  return `${req.protocol}://${req.get("host")}/api/payment/callback`;
+};
 
 // ─── Initiate Hubtel Checkout ─────────────────────────────────────────────────
 
@@ -17,10 +34,19 @@ const initiatePayment = async (req, res) => {
   }
 
   try {
+    const HUBTEL_AUTH = getHubtelAuth();
+    const HUBTEL_MERCHANT_ACCOUNT_NUMBER = getHubtelMerchantAccountNumber();
+    if (!HUBTEL_AUTH || !HUBTEL_MERCHANT_ACCOUNT_NUMBER) {
+      return res.status(500).json({
+        error: "Hubtel is not configured on the server.",
+        detail: "Set HUBTEL_AUTH (or HUBTEL_CLIENT_ID + HUBTEL_CLIENT_SECRET) and HUBTEL_MERCHANT_ACCOUNT_NUMBER in the backend .env.",
+      });
+    }
+
     const { from, to, bus, seat, passengerDetails, promoCode, discount } = bookingData;
 
     // Persist a pending booking so the callback can finalize it
-    await supabase.from("bookings").upsert({
+    const { error: upsertErr } = await supabase.from("bookings").upsert({
       id: clientReference,
       reference: clientReference,
       email: passengerDetails?.email || "",
@@ -38,163 +64,241 @@ const initiatePayment = async (req, res) => {
       status: "pending",
       created_at: new Date().toISOString(),
     });
-
-    // Payload exactly matching Hubtel docs
-    const payload = {
-      totalAmount: Number(totalAmount),
-      description: `UniGo Bus Ticket - ${from} to ${to}`,
-      callbackUrl: "https://webhook.site/8b4bbd0a-5f98-4b3d-abbe-b9b49767f7d5",
-      returnUrl: `${FRONTEND_URL}/booking/payment-return?ref=${clientReference}`,
-      merchantAccountNumber: HUBTEL_MERCHANT_ACCOUNT_NUMBER,
-      cancellationUrl: `${FRONTEND_URL}/booking/payment-return?ref=${clientReference}&cancelled=true`,
-      clientReference,
-    };
-
-    console.log("Hubtel request payload:", JSON.stringify(payload));
-    console.log("Hubtel auth header:", HUBTEL_AUTH);
-
-    const response = await axios.post(
-      "https://payproxyapi.hubtel.com/items/initiate",
-      payload,
-      {
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: HUBTEL_AUTH,
-        },
-      }
-    );
-
-    console.log("Hubtel response:", JSON.stringify(response.data));
-
-    const hubtelData = response.data;
-
-    if (hubtelData.responseCode !== "0000" && hubtelData.ResponseCode !== "0000") {
-      return res.status(400).json({
-        success: false,
-        message: "Failed to initiate Hubtel checkout.",
-        detail: hubtelData,
+    if (upsertErr) {
+      console.error("Booking upsert error:", upsertErr);
+      return res.status(500).json({
+        error: "Could not save booking before payment.",
+        detail: upsertErr.message || String(upsertErr),
       });
     }
 
-    const data = hubtelData.data || hubtelData.Data;
+    // Same shape as Hubtel Online Checkout docs (POST …/items/initiate).
+    // Docs use placeholder Authorization "Basic endjeOBiZHhza24=" and merchant "11684" — replace with YOUR
+    // HTTP REST API Basic token (base64 of clientId:clientSecret) and YOUR merchant account number.
+    const callbackUrl = getPaymentCallbackUrl(req);
+    console.log("Hubtel callbackUrl (server must be reachable here):", callbackUrl);
+
+    const pd = passengerDetails || {};
+    const payload = {
+      totalAmount: Number(totalAmount),
+      description: `UniGo Bus Ticket - ${from} to ${to}`,
+      callbackUrl,
+      returnUrl: `${FRONTEND_URL}/booking?ref=${encodeURIComponent(clientReference)}`,
+      merchantAccountNumber: HUBTEL_MERCHANT_ACCOUNT_NUMBER,
+      cancellationUrl: `${FRONTEND_URL}/booking?paymentCancelled=1`,
+      clientReference,
+    };
+    if (from && to) payload.title = `UniGo — ${from} to ${to}`;
+    if (pd.name) payload.payeeName = pd.name;
+    if (pd.email) payload.payeeEmail = pd.email;
+    if (pd.phone) payload.payeeMobileNumber = pd.phone;
+
+    const initiateUrl = getHubtelInitiateUrl();
+    console.log("Hubtel initiate URL:", initiateUrl);
+    console.log("Hubtel request payload:", JSON.stringify(payload));
+    console.log("Hubtel credential source:", getHubtelAuthSource());
+
+    const response = await axios.post(initiateUrl, payload, {
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: HUBTEL_AUTH,
+      },
+      maxRedirects: 5,
+    });
+
+    console.log("Hubtel response:", JSON.stringify(response.data));
+
+    const parsed = interpretHubtelInitiateResponse(response.data);
+    if (!parsed.ok) {
+      return res.status(400).json({
+        success: false,
+        message: parsed.message,
+        detail: parsed.detail,
+      });
+    }
+
+    const callbackLikelyUnreachable = isHubtelCallbackUnreachableFromInternet(callbackUrl);
 
     return res.status(200).json({
       success: true,
-      checkoutUrl: data.checkoutUrl || data.CheckoutUrl,
-      checkoutDirectUrl: data.checkoutDirectUrl || data.CheckoutDirectUrl,
-      checkoutId: data.checkoutId || data.CheckoutId,
-      clientReference: data.clientReference || data.ClientReference,
+      checkoutUrl: parsed.checkoutUrl,
+      checkoutDirectUrl: parsed.checkoutDirectUrl,
+      checkoutId: parsed.checkoutId,
+      clientReference: parsed.clientReference || clientReference,
+      callbackLikelyUnreachable,
     });
   } catch (error) {
     const hubtelStatus = error.response?.status;
     const hubtelBody = error.response?.data;
+    const hubtelMsg = formatHubtelErrorBody(hubtelBody);
     console.error("Hubtel initiate error:", JSON.stringify({ status: hubtelStatus, body: hubtelBody, message: error.message }));
 
-    return res.status(hubtelStatus || 500).json({
-      error: "Hubtel API error",
+    let hint;
+    if (hubtelStatus === 401 || hubtelStatus === 403) {
+      hint = HUBTEL_401_TROUBLESHOOTING;
+    } else if (hubtelStatus === 400 && hubtelMsg && /url|callback|invalid/i.test(hubtelMsg)) {
+      hint = "Hubtel rejected callbackUrl. Use a public HTTPS URL; set HUBTEL_CALLBACK_URL (e.g. ngrok in local dev).";
+    }
+
+    return res.status(hubtelStatus && hubtelStatus >= 400 ? hubtelStatus : 500).json({
+      error: hubtelMsg ? `Hubtel: ${hubtelMsg}` : "Hubtel API error",
       status: hubtelStatus,
       detail: hubtelBody || error.message,
+      hint,
     });
   }
 };
 
+// ─── Shared: mark bus booking paid (webhook + transaction-status sync) ─────────
+
+const lastHubtelStatusPoll = new Map();
+/** Keep small: return-page polling spaces requests; we also support ?fresh=1 to bypass this when confirming. */
+const HUBTEL_STATUS_POLL_GAP_MS = 800;
+
+async function applyBusBookingPaid(clientReference, amount) {
+  const { data: booking } = await supabase.from("bookings").select("*").eq("id", clientReference).single();
+  if (!booking || booking.status === "success") return;
+
+  await supabase
+    .from("bookings")
+    .update({
+      status: "success",
+      paid_at: new Date().toISOString(),
+      amount: amount != null ? amount : booking.amount,
+    })
+    .eq("id", clientReference);
+
+  if (booking.bus_id && booking.seat_id) {
+    const { data: busRow } = await supabase.from("buses").select("seats").eq("id", booking.bus_id).single();
+    if (busRow?.seats) {
+      const targetSeat = busRow.seats.find((s) => s.id === booking.seat_id);
+      if (targetSeat && targetSeat.status !== "booked") {
+        const updatedSeats = busRow.seats.map((s) =>
+          s.id === booking.seat_id ? { ...s, status: "booked", bookedBy: booking.name || "" } : s
+        );
+        await supabase.from("buses").update({ seats: updatedSeats }).eq("id", booking.bus_id);
+      }
+    }
+  }
+
+  try {
+    await sendBookingConfirmationEmail(booking.email, "Your UniGo Transport Booking Confirmation", {
+      name: booking.name,
+      email: booking.email,
+      phone: booking.phone,
+      from: booking.from_location,
+      to: booking.to_location,
+      departureTime: booking.departure_time,
+      seatId: booking.seat_id,
+      reference: clientReference,
+      amount: amount != null ? amount : booking.amount,
+      paid_at: new Date().toISOString(),
+    });
+  } catch (emailErr) {
+    console.error("Confirmation email error:", emailErr.message);
+  }
+}
+
+/** When return page polls while still pending, ask Hubtel if the client reference is paid (webhook may be late). */
+async function maybeSyncPendingBusBookingWithHubtel(reference) {
+  const now = Date.now();
+  if (now - (lastHubtelStatusPoll.get(reference) || 0) < HUBTEL_STATUS_POLL_GAP_MS) return;
+  lastHubtelStatusPoll.set(reference, now);
+
+  const auth = getHubtelAuth();
+  const merchant = getHubtelMerchantAccountNumber();
+  if (!auth || !merchant) return;
+
+  try {
+    const response = await axios.get(`https://api-txnstatus.hubtel.com/transactions/${merchant}/status`, {
+      params: hubtelTransactionStatusQueryParams(reference),
+      headers: { Authorization: auth, Accept: "application/json" },
+      timeout: 15000,
+    });
+
+    const root = response.data || {};
+    const record = resolveHubtelPaidTransactionRecord(root, reference);
+    if (record) {
+      await applyBusBookingPaid(reference, readHubtelTransactionAmount(record));
+    } else if (process.env.HUBTEL_DEBUG_SYNC === "1") {
+      const snippet = (() => {
+        try {
+          return JSON.stringify(root).slice(0, 900);
+        } catch {
+          return String(root);
+        }
+      })();
+      console.warn("Hubtel txn status (bus): no paid record for", reference, snippet);
+    }
+  } catch (e) {
+    const sc = e.response?.status;
+    if (sc !== 401 && sc !== 403) {
+      console.warn("Hubtel txn status sync (bus):", sc || e.message);
+    }
+  }
+}
+
+function normalizeHubtelCallbackData(event) {
+  let data = event.Data ?? event.data;
+  if (typeof data === "string") {
+    try {
+      data = JSON.parse(data);
+    } catch {
+      data = null;
+    }
+  }
+  if (!data && (event.ClientReference || event.clientReference)) data = event;
+  return data;
+}
+
 // ─── Hubtel Callback (server-to-server) ───────────────────────────────────────
 
 const handleCallback = async (req, res) => {
-  const event = req.body;
-  const data = event.Data || event.data;
+  const event = req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body) ? req.body : {};
+  console.log("Hubtel callback content-type:", req.get("content-type"), "keys:", Object.keys(event));
 
+  const data = normalizeHubtelCallbackData(event);
   if (!data) {
+    console.warn("Hubtel callback: no payload data object");
     return res.sendStatus(200);
   }
 
-  const status = data.Status || data.status;
+  const statusRaw = data.Status ?? data.status ?? "";
+  const status = String(statusRaw).toLowerCase();
   const clientReference = data.ClientReference || data.clientReference;
-  const amount = data.Amount || data.amount;
+  const amount = data.Amount ?? data.amount;
 
   if (!clientReference) {
+    console.warn("Hubtel callback: missing clientReference");
     return res.sendStatus(200);
   }
 
-  const isSuccess =
-    (event.ResponseCode === "0000" || event.responseCode === "0000") &&
-    (status === "Success" || status === "success");
+  const rc = String(
+    event.ResponseCode ?? event.responseCode ?? data.ResponseCode ?? data.responseCode ?? ""
+  ).trim();
+  const rcOk = rc === "0000" || rc === "0";
+  const explicitFail = ["failed", "fail", "cancelled", "canceled", "declined", "reversed"].includes(status);
+  const explicitSuccess = ["success", "paid", "complete", "completed"].includes(status);
+
+  const isSuccess = !explicitFail && (explicitSuccess || rcOk);
 
   try {
-    // Fetch the pending booking
-    const { data: booking } = await supabase
-      .from("bookings")
-      .select("*")
-      .eq("id", clientReference)
-      .single();
+    const { data: booking } = await supabase.from("bookings").select("*").eq("id", clientReference).single();
 
     if (!booking) {
-      console.error("Callback: no pending booking found for", clientReference);
+      console.error("Callback: no booking found for", clientReference);
       return res.sendStatus(200);
     }
 
     if (booking.status === "success") {
-      // Already processed — idempotent
       return res.sendStatus(200);
     }
 
     if (isSuccess) {
-      await supabase
-        .from("bookings")
-        .update({
-          status: "success",
-          paid_at: new Date().toISOString(),
-          amount: amount || booking.amount,
-        })
-        .eq("id", clientReference);
-
-      // Mark seat as booked
-      if (booking.bus_id && booking.seat_id) {
-        const { data: busRow } = await supabase
-          .from("buses")
-          .select("seats")
-          .eq("id", booking.bus_id)
-          .single();
-
-        if (busRow) {
-          const targetSeat = busRow.seats.find((s) => s.id === booking.seat_id);
-          if (targetSeat && targetSeat.status !== "booked") {
-            const updatedSeats = busRow.seats.map((s) =>
-              s.id === booking.seat_id
-                ? { ...s, status: "booked", bookedBy: booking.name || "" }
-                : s
-            );
-            await supabase.from("buses").update({ seats: updatedSeats }).eq("id", booking.bus_id);
-          }
-        }
-      }
-
-      // Send confirmation email
-      try {
-        await sendBookingConfirmationEmail(
-          booking.email,
-          "Your UniGo Transport Booking Confirmation",
-          {
-            name: booking.name,
-            email: booking.email,
-            phone: booking.phone,
-            from: booking.from_location,
-            to: booking.to_location,
-            departureTime: booking.departure_time,
-            seatId: booking.seat_id,
-            reference: clientReference,
-            amount: amount || booking.amount,
-            paid_at: new Date().toISOString(),
-          }
-        );
-      } catch (emailErr) {
-        console.error("Confirmation email error:", emailErr.message);
-      }
-    } else {
-      await supabase
-        .from("bookings")
-        .update({ status: "failed" })
-        .eq("id", clientReference);
+      await applyBusBookingPaid(clientReference, amount);
+    } else if (explicitFail) {
+      await supabase.from("bookings").update({ status: "failed" }).eq("id", clientReference);
     }
   } catch (err) {
     console.error("Error handling Hubtel callback:", err.message);
@@ -213,14 +317,19 @@ const getPaymentStatus = async (req, res) => {
   }
 
   try {
-    const { data: booking, error } = await supabase
-      .from("bookings")
-      .select("*")
-      .eq("id", reference)
-      .single();
+    let { data: booking, error } = await supabase.from("bookings").select("*").eq("id", reference).single();
 
     if (error || !booking) {
       return res.status(404).json({ success: false, message: "Booking not found." });
+    }
+
+    if (booking.status === "pending") {
+      const forceFresh =
+        req.query.fresh === "1" || req.query.fresh === "true" || req.query.sync === "1" || req.query.sync === "true";
+      if (forceFresh) lastHubtelStatusPoll.delete(reference);
+      await maybeSyncPendingBusBookingWithHubtel(reference);
+      const again = await supabase.from("bookings").select("*").eq("id", reference).single();
+      if (!again.error && again.data) booking = again.data;
     }
 
     return res.status(200).json({
@@ -257,13 +366,18 @@ const getTransactionStatus = async (req, res) => {
   }
 
   try {
-    const response = await axios.get(
-      `https://api-txnstatus.hubtel.com/transactions/${HUBTEL_MERCHANT_ACCOUNT_NUMBER}/status`,
-      {
-        params: { clientReference: reference },
-        headers: { Authorization: HUBTEL_AUTH },
-      }
-    );
+    const auth = getHubtelAuth();
+    const merchant = getHubtelMerchantAccountNumber();
+    if (!auth || !merchant) {
+      return res.status(500).json({
+        success: false,
+        error: "Hubtel is not configured on the server.",
+      });
+    }
+    const response = await axios.get(`https://api-txnstatus.hubtel.com/transactions/${merchant}/status`, {
+      params: hubtelTransactionStatusQueryParams(reference),
+      headers: { Authorization: auth },
+    });
 
     return res.status(200).json({ success: true, data: response.data });
   } catch (error) {

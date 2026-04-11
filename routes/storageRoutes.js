@@ -4,7 +4,6 @@ const {
   uploadImage,
   deleteImage,
   initiateStoragePayment,
-  handleStorageCallback,
   getStoragePaymentStatus,
   updateStorageBookingStatus,
 } = require("../controllers/storageController");
@@ -26,7 +25,7 @@ const upload = multer({
 router.post("/upload-image", upload.single("image"), uploadImage);
 router.post("/delete-image", deleteImage);
 router.post("/initiate-payment", initiateStoragePayment);
-router.post("/payment-callback", handleStorageCallback);
+// POST /api/storage/payment-callback is registered in index.js with raw body parser.
 router.get("/payment-status/:reference", getStoragePaymentStatus);
 router.patch("/bookings/:id/status", updateStorageBookingStatus);
 
