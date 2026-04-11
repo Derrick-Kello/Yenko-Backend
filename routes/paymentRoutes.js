@@ -1,8 +1,10 @@
 const express = require("express");
 const router = express.Router();
-const { verifyPaystack, handleWebhook } = require("../controllers/paymentController");
+const { initiatePayment, getPaymentStatus, getTransactionStatus } = require("../controllers/paymentController");
 
-router.post("/verify", verifyPaystack);
-router.post("/webhook", handleWebhook);
+router.post("/initiate", initiatePayment);
+// POST /api/payment/callback is registered in index.js with raw body parser (Hubtel may not use JSON-only bodies).
+router.get("/status/:reference", getPaymentStatus);
+router.get("/transaction-status/:reference", getTransactionStatus);
 
 module.exports = router;
