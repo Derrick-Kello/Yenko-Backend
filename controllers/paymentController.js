@@ -15,8 +15,6 @@ const {
   isHubtelCallbackUnreachableFromInternet,
 } = require("../utils/hubtelConfig");
 
-const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
-
 /** Public URL Hubtel POSTs to when payment completes. Must be reachable from the internet (use ngrok locally). */
 const getPaymentCallbackUrl = (req) => {
   const explicit = process.env.HUBTEL_CALLBACK_URL;
@@ -78,14 +76,22 @@ const initiatePayment = async (req, res) => {
     const callbackUrl = getPaymentCallbackUrl(req);
     console.log("Hubtel callbackUrl (server must be reachable here):", callbackUrl);
 
+    const frontendBase = String(process.env.FRONTEND_URL || "").trim().replace(/\/+$/, "");
+    if (!frontendBase) {
+      return res.status(500).json({
+        error: "FRONTEND_URL is not configured.",
+        detail: "Set FRONTEND_URL in the backend environment to your site origin (e.g. https://your-app.com).",
+      });
+    }
+
     const pd = passengerDetails || {};
     const payload = {
       totalAmount: Number(totalAmount),
       description: `UniGo Bus Ticket - ${from} to ${to}`,
       callbackUrl,
-      returnUrl: `${FRONTEND_URL}/booking?ref=${encodeURIComponent(clientReference)}`,
+      returnUrl: `${frontendBase}/booking?ref=${encodeURIComponent(clientReference)}`,
       merchantAccountNumber: HUBTEL_MERCHANT_ACCOUNT_NUMBER,
-      cancellationUrl: `${FRONTEND_URL}/booking?paymentCancelled=1`,
+      cancellationUrl: `${frontendBase}/booking?paymentCancelled=1`,
       clientReference,
     };
     if (from && to) payload.title = `UniGo — ${from} to ${to}`;

@@ -13,8 +13,6 @@ const {
   HUBTEL_401_TROUBLESHOOTING,
 } = require("../utils/hubtelConfig");
 
-const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
-
 // ─── Image Upload ─────────────────────────────────────────────────────────────
 
 const uploadImage = async (req, res) => {
@@ -103,13 +101,21 @@ const initiateStoragePayment = async (req, res) => {
       });
     }
 
+    const frontendBase = String(process.env.FRONTEND_URL || "").trim().replace(/\/+$/, "");
+    if (!frontendBase) {
+      return res.status(500).json({
+        error: "FRONTEND_URL is not configured.",
+        detail: "Set FRONTEND_URL in the backend environment to your site origin.",
+      });
+    }
+
     // Minimal fields match Hubtel docs sample; optional payee* only when set.
     const payload = {
       totalAmount: Number(totalAmount),
       description: `UniGo Storage Booking – ${(items || []).length} item(s)`,
       callbackUrl: `${req.protocol}://${req.get("host")}/api/storage/payment-callback`,
-      returnUrl: `${FRONTEND_URL}/storage/payment-return?ref=${clientReference}`,
-      cancellationUrl: `${FRONTEND_URL}/storage/payment-return?ref=${clientReference}&cancelled=true`,
+      returnUrl: `${frontendBase}/storage/payment-return?ref=${clientReference}`,
+      cancellationUrl: `${frontendBase}/storage/payment-return?ref=${clientReference}&cancelled=true`,
       merchantAccountNumber: HUBTEL_MERCHANT_ACCOUNT_NUMBER,
       clientReference,
     };
