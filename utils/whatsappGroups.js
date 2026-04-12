@@ -1,3 +1,18 @@
+/** Campus pickup labels in bookings → canonical name used in keys below */
+const KNUST_KUMASI_PICKUP_ALIASES = new Set([
+    "KNUST PArage grounds/GAza",
+    "KNUST Parade Grounds/Gaza",
+    "KNUST-Parade Grounds",
+    "KNUST-Gaza",
+]);
+
+function normalizeEndpointForWhatsApp(name) {
+    if (name == null || typeof name !== "string") return name;
+    const t = name.trim();
+    if (KNUST_KUMASI_PICKUP_ALIASES.has(t)) return "Kumasi KNUST Campus";
+    return t;
+}
+
 const groupLinks = {
     // Kumasi ↔ Accra Circle
     "Kumasi KNUST Campus - Accra - Circle": "https://chat.whatsapp.com/BrwxTclBwxvFdgKIQrmKtV?mode=ems_copy_c",
@@ -34,7 +49,9 @@ const groupLinks = {
 
 
 function getGroupLink(from, to) {
-    return groupLinks[`${from} - ${to}`];
+    const a = normalizeEndpointForWhatsApp(from);
+    const b = normalizeEndpointForWhatsApp(to);
+    return groupLinks[`${a} - ${b}`];
 }
 
-module.exports = { getGroupLink };
+module.exports = { getGroupLink, normalizeEndpointForWhatsApp };
