@@ -89,9 +89,10 @@ const initiatePayment = async (req, res) => {
       totalAmount: Number(totalAmount),
       description: `UniGo Bus Ticket - ${from} to ${to}`,
       callbackUrl,
-      returnUrl: `${frontendBase}/booking?ref=${encodeURIComponent(clientReference)}`,
+      // Browser lands here first; PaymentReturnPage forwards query string to /booking (same behavior as direct /booking?ref=).
+      returnUrl: `${frontendBase}/booking/payment-return?ref=${encodeURIComponent(clientReference)}`,
       merchantAccountNumber: HUBTEL_MERCHANT_ACCOUNT_NUMBER,
-      cancellationUrl: `${frontendBase}/booking?paymentCancelled=1`,
+      cancellationUrl: `${frontendBase}/booking/payment-return?paymentCancelled=1`,
       clientReference,
     };
     if (from && to) payload.title = `UniGo — ${from} to ${to}`;

@@ -12,7 +12,13 @@ const storageRoutes = require("./routes/storageRoutes");
 const app = express();
 app.set("trust proxy", 1);
 
-app.use(cors());
+app.use(
+  cors({
+    origin: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+  })
+);
 
 const hubtelRawBodyParser = bodyParser.raw({ type: () => true, limit: "5mb" });
 
