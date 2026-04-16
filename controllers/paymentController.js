@@ -1,4 +1,5 @@
 const axios = require("axios");
+const { getFrontendBase } = require("../utils/frontendUrl");
 const { supabase } = require("../utils/supabase");
 const { sendBookingConfirmationEmail } = require("../utils/sendBookingConfirmation");
 const {
@@ -14,6 +15,7 @@ const {
   HUBTEL_401_TROUBLESHOOTING,
   isHubtelCallbackUnreachableFromInternet,
 } = require("../utils/hubtelConfig");
+const { normalizeInitiateBody, validateInitiateFields } = require("../utils/initiatePaymentBody");
 
 /** Public URL Hubtel POSTs to when payment completes. Must be reachable from the internet (use ngrok locally). */
 const getPaymentCallbackUrl = (req) => {
@@ -25,11 +27,12 @@ const getPaymentCallbackUrl = (req) => {
 // ─── Initiate Hubtel Checkout ─────────────────────────────────────────────────
 
 const initiatePayment = async (req, res) => {
-  const { bookingData, totalAmount, clientReference } = req.body;
-
-  if (!bookingData || !totalAmount || !clientReference) {
-    return res.status(400).json({ error: "Missing required payment fields." });
+  const normalized = normalizeInitiateBody(req);
+  const checked = validateInitiateFields(normalized);
+  if (!checked.ok) {
+    return res.status(400).json(checked.response);
   }
+  const { bookingData, totalAmount, clientReference } = checked;
 
   try {
     const HUBTEL_AUTH = getHubtelAuth();
@@ -56,7 +59,7 @@ const initiatePayment = async (req, res) => {
       seat_id: seat?.id || "",
       seat_number: seat?.number || null,
       departure_time: bus?.departureTime || "",
-      amount: totalAmount,
+      amount: Number(totalAmount),
       promo_code: promoCode || null,
       discount: discount || null,
       status: "pending",
@@ -76,11 +79,13 @@ const initiatePayment = async (req, res) => {
     const callbackUrl = getPaymentCallbackUrl(req);
     console.log("Hubtel callbackUrl (server must be reachable here):", callbackUrl);
 
-    const frontendBase = String(process.env.FRONTEND_URL || "").trim().replace(/\/+$/, "");
+    const frontendBase = getFrontendBase();
     if (!frontendBase) {
       return res.status(500).json({
         error: "FRONTEND_URL is not configured.",
-        detail: "Set FRONTEND_URL in the backend environment to your site origin (e.g. https://your-app.com).",
+        detail:
+          "Set FRONTEND_URL in the backend environment to your site origin (e.g. https://your-app.com). " +
+          "Local dev defaults to http://localhost:5173 when NODE_ENV is not production.",
       });
     }
 

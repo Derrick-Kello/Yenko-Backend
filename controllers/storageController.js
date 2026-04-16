@@ -1,4 +1,5 @@
 const axios = require("axios");
+const { getFrontendBase } = require("../utils/frontendUrl");
 const { supabase } = require("../utils/supabase");
 const cloudinary = require("../utils/cloudinary");
 const {
@@ -12,6 +13,7 @@ const {
   hubtelTransactionStatusQueryParams,
   HUBTEL_401_TROUBLESHOOTING,
 } = require("../utils/hubtelConfig");
+const { normalizeInitiateBody, validateInitiateFields } = require("../utils/initiatePaymentBody");
 
 // ─── Image Upload ─────────────────────────────────────────────────────────────
 
@@ -59,11 +61,12 @@ const deleteImage = async (req, res) => {
 // ─── Initiate Storage Payment (Hubtel) ────────────────────────────────────────
 
 const initiateStoragePayment = async (req, res) => {
-  const { bookingData, totalAmount, clientReference } = req.body;
-
-  if (!bookingData || !totalAmount || !clientReference) {
-    return res.status(400).json({ error: "Missing required payment fields." });
+  const normalized = normalizeInitiateBody(req);
+  const checked = validateInitiateFields(normalized);
+  if (!checked.ok) {
+    return res.status(400).json(checked.response);
   }
+  const { bookingData, totalAmount, clientReference } = checked;
 
   try {
     const HUBTEL_AUTH = getHubtelAuth();
@@ -75,7 +78,7 @@ const initiateStoragePayment = async (req, res) => {
       });
     }
 
-    const { studentName, email, phone, items, startDate, transportRef } = bookingData;
+    const { studentName, email, phone, items, startDate, transportRef, promoCode, discount } = bookingData;
 
     // Persist a pending storage booking
     const { error: upsertErr } = await supabase.from("storage_bookings").upsert({
@@ -87,6 +90,8 @@ const initiateStoragePayment = async (req, res) => {
       items: items || [],
       start_date: startDate || new Date().toISOString(),
       total_amount: totalAmount,
+      promo_code: promoCode || null,
+      discount: discount != null && discount !== "" ? Number(discount) : null,
       status: "pending",
       transport_ref: transportRef || null,
       has_transport: !!transportRef,
@@ -101,11 +106,13 @@ const initiateStoragePayment = async (req, res) => {
       });
     }
 
-    const frontendBase = String(process.env.FRONTEND_URL || "").trim().replace(/\/+$/, "");
+    const frontendBase = getFrontendBase();
     if (!frontendBase) {
       return res.status(500).json({
         error: "FRONTEND_URL is not configured.",
-        detail: "Set FRONTEND_URL in the backend environment to your site origin.",
+        detail:
+          "Set FRONTEND_URL in the backend environment to your site origin. " +
+          "Local dev defaults to http://localhost:5173 when NODE_ENV is not production.",
       });
     }
 
