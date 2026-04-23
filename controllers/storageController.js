@@ -78,7 +78,34 @@ const initiateStoragePayment = async (req, res) => {
       });
     }
 
-    const { studentName, email, phone, items, startDate, transportRef, promoCode, discount } = bookingData;
+    const {
+      studentName,
+      email,
+      phone,
+      items,
+      startDate,
+      transportRef,
+      promoCode,
+      discount,
+    } = bookingData;
+
+    const hallName = bookingData.hallName ?? bookingData.hall_name;
+    const roomNumber = bookingData.roomNumber ?? bookingData.room_number;
+    const hall = (hallName != null ? String(hallName) : "").trim();
+    const room = (roomNumber != null ? String(roomNumber) : "").trim();
+
+    if (!hall) {
+      return res.status(400).json({
+        error: "Hall or hostel is required.",
+        detail: "bookingData.hallName must be a non-empty string after trimming.",
+      });
+    }
+    if (!room) {
+      return res.status(400).json({
+        error: "Room number is required.",
+        detail: "bookingData.roomNumber must be a non-empty string after trimming.",
+      });
+    }
 
     // Persist a pending storage booking
     const { error: upsertErr } = await supabase.from("storage_bookings").upsert({
@@ -95,6 +122,8 @@ const initiateStoragePayment = async (req, res) => {
       status: "pending",
       transport_ref: transportRef || null,
       has_transport: !!transportRef,
+      hall_name: hall,
+      room_number: room,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     });
@@ -317,6 +346,8 @@ const getStoragePaymentStatus = async (req, res) => {
         items: booking.items,
         start_date: booking.start_date,
         transport_ref: booking.transport_ref,
+        hall_name: booking.hall_name,
+        room_number: booking.room_number,
       },
     });
   } catch (error) {
