@@ -283,6 +283,30 @@ function readHubtelTransactionAmount(record) {
   return a != null ? Number(a) : null;
 }
 
+function shouldLogFullHubtelCallback() {
+  const v = stripQuotes(process.env.HUBTEL_LOG_CALLBACK_PAYLOAD || "").toLowerCase();
+  if (v === "0" || v === "false" || v === "off" || v === "no") return false;
+  if (v === "1" || v === "true" || v === "on" || v === "yes") return true;
+  return process.env.NODE_ENV === "production";
+}
+
+function hubtelCallbackLogMaxChars() {
+  const n = Number(stripQuotes(process.env.HUBTEL_CALLBACK_LOG_MAX_CHARS || ""));
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 500000) : 100000;
+}
+
+function logHubtelCallbackPayload(label, payload) {
+  if (!shouldLogFullHubtelCallback()) return;
+  const max = hubtelCallbackLogMaxChars();
+  try {
+    const s = typeof payload === "string" ? payload : JSON.stringify(payload);
+    const truncated = s.length > max ? `${s.slice(0, max)}…[truncated ${s.length - max} chars]` : s;
+    console.log(`[Hubtel callback ${label}] full JSON:`, truncated);
+  } catch (e) {
+    console.log(`[Hubtel callback ${label}] full JSON: (stringify failed)`, e.message);
+  }
+}
+
 module.exports = {
   stripQuotes,
   getHubtelAuth,
@@ -300,4 +324,6 @@ module.exports = {
   resolveHubtelPaidTransactionRecord,
   hubtelTransactionStatusQueryParams,
   isHubtelCallbackUnreachableFromInternet,
+  shouldLogFullHubtelCallback,
+  logHubtelCallbackPayload,
 };

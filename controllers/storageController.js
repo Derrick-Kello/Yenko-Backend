@@ -12,6 +12,7 @@ const {
   readHubtelTransactionAmount,
   hubtelTransactionStatusQueryParams,
   HUBTEL_401_TROUBLESHOOTING,
+  logHubtelCallbackPayload,
 } = require("../utils/hubtelConfig");
 const { normalizeInitiateBody, validateInitiateFields } = require("../utils/initiatePaymentBody");
 
@@ -268,6 +269,7 @@ function normalizeStorageCallbackData(event) {
 const handleStorageCallback = async (req, res) => {
   const event = req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body) ? req.body : {};
   console.log("Hubtel storage callback keys:", Object.keys(event));
+  logHubtelCallbackPayload("storage", event);
 
   const data = normalizeStorageCallbackData(event);
   if (!data) {

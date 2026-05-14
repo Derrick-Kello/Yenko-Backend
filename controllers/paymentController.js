@@ -14,6 +14,7 @@ const {
   hubtelTransactionStatusQueryParams,
   HUBTEL_401_TROUBLESHOOTING,
   isHubtelCallbackUnreachableFromInternet,
+  logHubtelCallbackPayload,
 } = require("../utils/hubtelConfig");
 const { normalizeInitiateBody, validateInitiateFields } = require("../utils/initiatePaymentBody");
 
@@ -269,6 +270,7 @@ function normalizeHubtelCallbackData(event) {
 const handleCallback = async (req, res) => {
   const event = req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body) ? req.body : {};
   console.log("Hubtel callback content-type:", req.get("content-type"), "keys:", Object.keys(event));
+  logHubtelCallbackPayload("bus", event);
 
   const data = normalizeHubtelCallbackData(event);
   if (!data) {
