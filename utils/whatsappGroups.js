@@ -4,6 +4,7 @@ const KNUST_KUMASI_PICKUP_ALIASES = new Set([
     "KNUST Parade Grounds/Gaza",
     "KNUST-Parade Grounds",
     "KNUST-Gaza",
+    "KNUST-Brunei",
 ]);
 
 function normalizeEndpointForWhatsApp(name) {

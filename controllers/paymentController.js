@@ -419,4 +419,133 @@ const getTransactionStatus = async (req, res) => {
   }
 };
 
-module.exports = { initiatePayment, handleCallback, getPaymentStatus, getTransactionStatus };
+async function validate100PercentPromo(promoCode) {
+  const code = promoCode != null ? String(promoCode).trim().toUpperCase() : "";
+  if (!code) {
+    return { ok: false, message: "A 100% promo code is required for a free booking." };
+  }
+
+  const { data: promo, error } = await supabase
+    .from("promo_codes")
+    .select("*")
+    .eq("code", code)
+    .single();
+
+  if (error || !promo) {
+    return { ok: false, message: "Invalid promo code." };
+  }
+  if (!promo.is_active) {
+    return { ok: false, message: "This promo code is not active." };
+  }
+  if (promo.expires_at && new Date(promo.expires_at) < new Date()) {
+    return { ok: false, message: "This promo code has expired." };
+  }
+  if (promo.max_uses != null && promo.used_count >= promo.max_uses) {
+    return { ok: false, message: "This promo code has reached its usage limit." };
+  }
+  if (promo.discount_type !== "percentage" || Number(promo.discount_value) < 100) {
+    return { ok: false, message: "Complimentary booking requires a 100% discount promo code." };
+  }
+
+  return { ok: true, promo };
+}
+
+/** 100% promo — confirm ticket without Hubtel checkout. */
+const complimentaryBooking = async (req, res) => {
+  const normalized = normalizeInitiateBody(req);
+  const ref = normalized.clientReference != null ? String(normalized.clientReference).trim() : "";
+  const { bookingData } = normalized;
+
+  if (!ref) {
+    return res.status(400).json({ success: false, error: "clientReference is required." });
+  }
+  if (bookingData == null || typeof bookingData !== "object" || Array.isArray(bookingData)) {
+    return res.status(400).json({ success: false, error: "bookingData must be a JSON object." });
+  }
+
+  const { from, to, bus, seat, passengerDetails, promoCode, discount } = bookingData;
+  const promoCheck = await validate100PercentPromo(promoCode);
+  if (!promoCheck.ok) {
+    return res.status(400).json({ success: false, error: promoCheck.message });
+  }
+
+  if (!bus?.id || !seat?.id) {
+    return res.status(400).json({ success: false, error: "Bus and seat are required." });
+  }
+
+  try {
+    const { data: busRow, error: busErr } = await supabase
+      .from("buses")
+      .select("seats")
+      .eq("id", bus.id)
+      .single();
+
+    if (busErr || !busRow) {
+      return res.status(404).json({ success: false, error: "Bus not found." });
+    }
+
+    const seatRow = busRow.seats?.find((s) => s.id === seat.id);
+    if (!seatRow) {
+      return res.status(404).json({ success: false, error: "Seat not found." });
+    }
+    if (seatRow.status === "booked") {
+      return res.status(409).json({ success: false, error: "Seat is no longer available." });
+    }
+
+    const basePrice = Math.max(0, Number(bus.price)) || 0;
+    const savedDiscount =
+      discount != null && Number.isFinite(Number(discount)) ? Number(discount) : basePrice;
+
+    const { error: upsertErr } = await supabase.from("bookings").upsert({
+      id: ref,
+      reference: ref,
+      email: passengerDetails?.email || "",
+      name: passengerDetails?.name || "",
+      phone: passengerDetails?.phone || "",
+      from_location: from || "",
+      to_location: to || "",
+      bus_id: bus.id,
+      seat_id: seat.id,
+      seat_number: seat.number ?? null,
+      departure_time: bus.departureTime || "",
+      amount: 0,
+      promo_code: promoCheck.promo.code,
+      discount: savedDiscount > 0 ? savedDiscount : null,
+      status: "pending",
+      created_at: new Date().toISOString(),
+    });
+
+    if (upsertErr) {
+      console.error("Complimentary booking upsert error:", upsertErr);
+      return res.status(500).json({
+        success: false,
+        error: "Could not save booking.",
+        detail: upsertErr.message || String(upsertErr),
+      });
+    }
+
+    await applyBusBookingPaid(ref, 0);
+
+    await supabase
+      .from("promo_codes")
+      .update({ used_count: (promoCheck.promo.used_count || 0) + 1 })
+      .eq("code", promoCheck.promo.code);
+
+    return res.status(200).json({ success: true, clientReference: ref });
+  } catch (error) {
+    console.error("Complimentary booking error:", error.message);
+    return res.status(500).json({
+      success: false,
+      error: "Could not complete complimentary booking.",
+      detail: error.message,
+    });
+  }
+};
+
+module.exports = {
+  initiatePayment,
+  complimentaryBooking,
+  handleCallback,
+  getPaymentStatus,
+  getTransactionStatus,
+};

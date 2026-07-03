@@ -269,6 +269,7 @@ function normalizeStorageCallbackData(event) {
 const handleStorageCallback = async (req, res) => {
   const event = req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body) ? req.body : {};
   console.log("Hubtel storage callback keys:", Object.keys(event));
+  console.log("[Hubtel callback storage] received", { keyCount: Object.keys(event).length });
   logHubtelCallbackPayload("storage", event);
 
   const data = normalizeStorageCallbackData(event);
