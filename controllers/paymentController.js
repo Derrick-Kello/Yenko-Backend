@@ -25,6 +25,7 @@ const {
   consumeSeatHolds,
 } = require("../utils/seatHolds");
 const { logBookingEvent, EVENT } = require("../utils/bookingEvents");
+const { buildTicketPdf, ticketFromBookingRows } = require("../utils/ticketPdf");
 
 /** Public URL Hubtel POSTs to when payment completes. Must be reachable from the internet (use ngrok locally). */
 const getPaymentCallbackUrl = (req) => {
@@ -621,6 +622,55 @@ const getTransactionStatus = async (req, res) => {
   }
 };
 
+// ─── Ticket PDF (UniGo site) ──────────────────────────────────────────────────
+
+/**
+ * The official ticket for any paid booking, by reference.
+ *
+ * Email delivery has never worked on this deployment, so the ticket has to be
+ * something the passenger can always pull rather than something we push. The
+ * site downloads this automatically the moment payment confirms, and again from
+ * My Tickets.
+ *
+ * The reference is the bearer token here — the same assumption the site already
+ * makes, since `/booking?ref=…` shows the full booking to anyone with the link.
+ */
+const getTicketPdf = async (req, res) => {
+  const { reference } = req.params;
+  if (!reference) {
+    return res.status(400).json({ success: false, error: "Reference is required." });
+  }
+
+  try {
+    const rows = await resolveBookingRows(reference);
+    if (rows.length === 0) {
+      return res.status(404).json({ success: false, error: "Booking not found." });
+    }
+
+    const paidRows = rows.filter((row) => String(row.status).toLowerCase() === "success");
+    if (paidRows.length === 0) {
+      return res.status(409).json({
+        success: false,
+        error: "This booking has not been paid for yet, so there is no ticket to download.",
+      });
+    }
+
+    const partner = await loadPartnerForBooking(paidRows[0].partner_id);
+    const pdf = await buildTicketPdf(
+      ticketFromBookingRows(paidRows, { channelName: partner?.name || null })
+    );
+
+    const filename = `unigo-ticket-${paidRows[0].partner_ref || reference}.pdf`;
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Length", pdf.length);
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    return res.status(200).end(pdf);
+  } catch (error) {
+    console.error("Ticket PDF error:", error.message);
+    return res.status(500).json({ success: false, error: "Could not generate the ticket." });
+  }
+};
+
 async function validate100PercentPromo(promoCode) {
   const code = promoCode != null ? String(promoCode).trim().toUpperCase() : "";
   if (!code) {
@@ -750,6 +800,7 @@ module.exports = {
   handleCallback,
   getPaymentStatus,
   getTransactionStatus,
+  getTicketPdf,
   // Shared with the partner API so both channels use one Hubtel integration.
   applyBusBookingPaid,
   maybeSyncPendingBusBookingWithHubtel,
