@@ -1,175 +1,9 @@
 const nodemailer = require("nodemailer");
-const PDFDocument = require("pdfkit");
-const fs = require("fs");
-const path = require("path");
 const { getGroupLink } = require("./whatsappGroups");
-
-// Color scheme - Updated for Yenko Transport branding
-const colors = {
-    darkBlue: "#1e40af",      // Yenko primary blue
-    lightBlue: "#3b82f6",     // Yenko secondary blue
-    yellow: "#fbbf24",        // Yenko accent yellow
-    white: "#ffffff",
-    gray: "#6b7280",
-    lightGray: "#e5e7eb",
-    black: "#000000"
-};
-
-async function generatePDFBuffer(booking) {
-    return new Promise((resolve) => {
-        const doc = new PDFDocument({
-            margins: { top: 50, bottom: 50, left: 50, right: 50 },
-            size: "A4"
-        });
-
-        const buffers = [];
-        doc.on("data", buffers.push.bind(buffers));
-        doc.on("end", () => resolve(Buffer.concat(buffers)));
-
-        // Helper function to draw text with proper wrapping
-        function drawField(label, value, x, y, labelWidth, fieldWidth) {
-            doc.fontSize(12).fillColor(colors.gray).text(label, x, y, { width: labelWidth, align: 'left' });
-
-            // Calculate the y position for the value - on the same line as label
-            const textY = y;
-
-            // Draw the value with proper wrapping
-            doc.fontSize(12)
-                .fillColor(colors.black)
-                .text(value, x + labelWidth, textY, {
-                    width: fieldWidth,
-                    align: 'left'
-                });
-
-            // Return height of content for proper spacing
-            return Math.max(
-                doc.heightOfString(label, { width: labelWidth }),
-                doc.heightOfString(value, { width: fieldWidth })
-            );
-        }
-
-        // Header with Yenko Transport branding
-        doc.rect(0, 0, doc.page.width, 120)
-            .fill(colors.darkBlue);
-
-        doc.fontSize(24)
-            .fillColor(colors.yellow)
-            .text("YENKO TRANSPORT", 50, 45, { align: "center" });
-
-        doc.fontSize(14)
-            .fillColor(colors.white)
-            .text("Safe & Reliable Student Transport", 50, 72, { align: "center" });
-
-        doc.fontSize(16)
-            .fillColor(colors.white)
-            .text("Booking Receipt", 50, 95, { align: "center" });
-
-        // Booking Reference - Highlighted Box with Yenko colors
-        doc.rect(50, 140, doc.page.width - 100, 50)
-            .fillAndStroke(colors.lightGray, colors.darkBlue);
-
-        doc.fillColor(colors.darkBlue)
-            .fontSize(14)
-            .text("Booking Reference:", 70, 155);
-
-        doc.fontSize(16)
-            .fillColor(colors.darkBlue)
-            .text(booking.reference, 220, 155, { bold: true });
-
-        // Booking Details
-        doc.fontSize(16)
-            .fillColor(colors.darkBlue)
-            .text("Booking Details", 50, 210);
-
-        doc.moveTo(50, 235)
-            .lineTo(doc.page.width - 50, 235)
-            .stroke(colors.lightBlue);
-
-        // Customer Information Section
-        let startY = 250;
-        const lineHeightBase = 25;
-        const padding = 10;
-
-        // Define columns with proper widths for better layout
-        const leftColX = 50;
-        const leftLabelWidth = 120;
-        const leftValueWidth = 180;
-
-        const rightColX = 360;
-        const rightLabelWidth = 80;
-        const rightValueWidth = 105;
-
-        // Left column - customer information
-        let currentY = startY;
-
-        // Customer name
-        let fieldHeight = drawField("Student Name:", booking.name, leftColX, currentY,
-            leftLabelWidth, leftValueWidth);
-        currentY += fieldHeight + padding;
-
-        // Email - potentially long field that needs wrapping
-        fieldHeight = drawField("Email:", booking.email, leftColX, currentY,
-            leftLabelWidth, leftValueWidth);
-        currentY += fieldHeight + padding;
-
-        // Phone
-        fieldHeight = drawField("Phone:", booking.phone, leftColX, currentY,
-            leftLabelWidth, leftValueWidth);
-        currentY += fieldHeight + padding;
-
-        // Amount Paid
-        fieldHeight = drawField("Amount Paid:", `GHC ${booking.amount}`, leftColX, currentY,
-            leftLabelWidth, leftValueWidth);
-        currentY += fieldHeight + padding;
-
-        // Right column - journey details
-        currentY = startY;
-
-        // From
-        fieldHeight = drawField("From:", booking.from, rightColX, currentY,
-            rightLabelWidth, rightValueWidth);
-        currentY += fieldHeight + padding;
-
-        // To
-        fieldHeight = drawField("To:", booking.to, rightColX, currentY,
-            rightLabelWidth, rightValueWidth);
-        currentY += fieldHeight + padding;
-
-        // Departure
-        fieldHeight = drawField("Departure:", booking.departureTime, rightColX, currentY,
-            rightLabelWidth, rightValueWidth);
-        currentY += fieldHeight + padding;
-
-        // Seat
-        fieldHeight = drawField("Seat:", booking.seatId, rightColX, currentY,
-            rightLabelWidth, rightValueWidth);
-        currentY += fieldHeight + padding;
-
-
-        // Payment Date
-        fieldHeight = drawField("Payment Date:", booking.paid_at, rightColX, currentY,
-            rightLabelWidth, rightValueWidth);
-
-        // Footer with Yenko branding
-        const footerY = doc.page.height - 100;
-
-        doc.rect(0, footerY, doc.page.width, 50)
-            .fill(colors.darkBlue);
-
-        doc.fillColor(colors.yellow)
-            .fontSize(10)
-            .text("Thank you for choosing Yenko Transport for your journey!", 50, footerY + 15, { align: "center" });
-
-        doc.fillColor(colors.white)
-            .fontSize(10)
-            .text("Please present this receipt when boarding.", 50, footerY + 30, { align: "center" });
-
-        doc.end();
-    });
-}
+const { buildTicketPdf } = require("./ticketPdf");
 
 async function sendBookingConfirmationEmail(email, subject, booking) {
-    const transporter = nodemailer.createTransporter({
+    const transporter = nodemailer.createTransport({
         service: "Gmail",
         auth: {
             user: process.env.EMAIL_USER,
@@ -420,7 +254,22 @@ async function sendBookingConfirmationEmail(email, subject, booking) {
     </html>
   `;
 
-    const pdfBuffer = await generatePDFBuffer(booking);
+    // Same document the partner apps let the passenger download.
+    const pdfBuffer = await buildTicketPdf({
+        reference: booking.reference,
+        scanCode: booking.scanCode || booking.reference,
+        passengerName: booking.name,
+        email: booking.email,
+        phone: booking.phone,
+        from: booking.from,
+        to: booking.to,
+        departureTime: booking.departureTime,
+        seatLabel: booking.seatId,
+        seatCount: String(booking.seatId || "").split(",").length,
+        amount: booking.amount,
+        paidAt: booking.paid_at,
+        channelName: booking.channelName || null,
+    });
 
     await transporter.sendMail({
         from: `"Yenko Transport" <${process.env.EMAIL_USER}>`,
@@ -429,7 +278,7 @@ async function sendBookingConfirmationEmail(email, subject, booking) {
         html: htmlContent,
         attachments: [
             {
-                filename: "yenko-transport-receipt.pdf",
+                filename: "unigo-transport-ticket.pdf",
                 content: pdfBuffer,
                 contentType: "application/pdf",
             },

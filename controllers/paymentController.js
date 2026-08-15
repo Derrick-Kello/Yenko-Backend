@@ -17,6 +17,14 @@ const {
   logHubtelCallbackPayload,
 } = require("../utils/hubtelConfig");
 const { normalizeInitiateBody, validateInitiateFields } = require("../utils/initiatePaymentBody");
+const { computeCommission } = require("../utils/partnerCommission");
+const {
+  getHeldSeatIds,
+  acquireSeatHolds,
+  releaseSeatHolds,
+  consumeSeatHolds,
+} = require("../utils/seatHolds");
+const { logBookingEvent, EVENT } = require("../utils/bookingEvents");
 
 /** Public URL Hubtel POSTs to when payment completes. Must be reachable from the internet (use ngrok locally). */
 const getPaymentCallbackUrl = (req) => {
@@ -47,6 +55,25 @@ const initiatePayment = async (req, res) => {
 
     const { from, to, bus, seat, passengerDetails, promoCode, discount } = bookingData;
 
+    // Claim the seat before sending the user to Hubtel. Partner apps sell from
+    // the same pool at the same time, so this is what stops a double sale in the
+    // window between checkout starting and payment confirming.
+    if (bus?.id && seat?.id) {
+      const hold = await acquireSeatHolds({
+        busId: bus.id,
+        seatIds: [seat.id],
+        reference: clientReference,
+        channel: "unigo",
+      });
+
+      if (!hold.ok) {
+        return res.status(409).json({
+          success: false,
+          error: `Seat ${seat.number ?? seat.id} was just taken by another booking. Please choose another seat.`,
+        });
+      }
+    }
+
     // Persist a pending booking so the callback can finalize it
     const { error: upsertErr } = await supabase.from("bookings").upsert({
       id: clientReference,
@@ -68,11 +95,23 @@ const initiatePayment = async (req, res) => {
     });
     if (upsertErr) {
       console.error("Booking upsert error:", upsertErr);
+      await releaseSeatHolds(clientReference, { reason: "booking-upsert-failed" });
       return res.status(500).json({
         error: "Could not save booking before payment.",
         detail: upsertErr.message || String(upsertErr),
       });
     }
+
+    await logBookingEvent({
+      reference: clientReference,
+      bookingId: clientReference,
+      busId: bus?.id,
+      type: EVENT.BOOKING_CREATED,
+      channel: "unigo",
+      actor: "unigo-site",
+      message: `Seat ${seat?.number ?? seat?.id ?? "?"} reserved for ${passengerDetails?.name || "passenger"}.`,
+      meta: { seatNumber: seat?.number ?? null, total: Number(totalAmount) },
+    });
 
     // Same shape as Hubtel Online Checkout docs (POST …/items/initiate).
     // Docs use placeholder Authorization "Basic endjeOBiZHhza24=" and merchant "11684" — replace with YOUR
@@ -105,6 +144,17 @@ const initiatePayment = async (req, res) => {
     if (pd.name) payload.payeeName = pd.name;
     if (pd.email) payload.payeeEmail = pd.email;
     if (pd.phone) payload.payeeMobileNumber = pd.phone;
+
+    await logBookingEvent({
+      reference: clientReference,
+      bookingId: clientReference,
+      busId: bus?.id,
+      type: EVENT.PAYMENT_STARTED,
+      channel: "unigo",
+      actor: "unigo-site",
+      message: `Hubtel checkout opened for GH₵${Number(totalAmount).toFixed(2)}.`,
+      meta: { total: Number(totalAmount) },
+    });
 
     const initiateUrl = getHubtelInitiateUrl();
     console.log("Hubtel initiate URL:", initiateUrl);
@@ -169,52 +219,154 @@ const lastHubtelStatusPoll = new Map();
 /** Keep small: return-page polling spaces requests; we also support ?fresh=1 to bypass this when confirming. */
 const HUBTEL_STATUS_POLL_GAP_MS = 800;
 
-async function applyBusBookingPaid(clientReference, amount) {
-  const { data: booking } = await supabase.from("bookings").select("*").eq("id", clientReference).single();
-  if (!booking || booking.status === "success") return;
-
-  await supabase
+/**
+ * Rows a Hubtel clientReference refers to.
+ *
+ * UniGo's own checkout books one seat per payment, so the reference IS the
+ * booking id. A partner channel (HostelHubb) can sell several seats in one
+ * payment; those rows share a `group_ref` and that group_ref is the reference.
+ * Both shapes come through the same webhook, so resolve either way.
+ */
+async function resolveBookingRows(clientReference) {
+  const { data: byId } = await supabase
     .from("bookings")
-    .update({
-      status: "success",
-      paid_at: new Date().toISOString(),
-      amount: amount != null ? amount : booking.amount,
-    })
-    .eq("id", clientReference);
+    .select("*")
+    .eq("id", clientReference)
+    .maybeSingle();
+  if (byId) return [byId];
 
-  if (booking.bus_id && booking.seat_id) {
-    const { data: busRow } = await supabase.from("buses").select("seats").eq("id", booking.bus_id).single();
-    if (busRow?.seats) {
-      const targetSeat = busRow.seats.find((s) => s.id === booking.seat_id);
-      if (targetSeat && targetSeat.status !== "booked") {
-        const updatedSeats = busRow.seats.map((s) =>
-          s.id === booking.seat_id ? { ...s, status: "booked", bookedBy: booking.name || "" } : s
-        );
-        await supabase.from("buses").update({ seats: updatedSeats }).eq("id", booking.bus_id);
-      }
+  const { data: byGroup } = await supabase
+    .from("bookings")
+    .select("*")
+    .eq("group_ref", clientReference)
+    .order("seat_number", { ascending: true });
+
+  return byGroup || [];
+}
+
+/** Partner terms for the commission ledger. Null for direct UniGo bookings. */
+async function loadPartnerForBooking(partnerId) {
+  if (!partnerId) return null;
+  try {
+    const { data, error } = await supabase.from("partners").select("*").eq("id", partnerId).maybeSingle();
+    if (error) {
+      console.warn("Partner lookup failed (commission not recorded):", error.message);
+      return null;
+    }
+    return data || null;
+  } catch (err) {
+    console.warn("Partner lookup threw (commission not recorded):", err.message);
+    return null;
+  }
+}
+
+async function applyBusBookingPaid(clientReference, amount) {
+  const rows = await resolveBookingRows(clientReference);
+  if (rows.length === 0) return;
+
+  const unpaid = rows.filter((row) => row.status !== "success");
+  if (unpaid.length === 0) return;
+
+  const paidAt = new Date().toISOString();
+  const reported = amount != null && Number.isFinite(Number(amount)) ? Number(amount) : null;
+  // Hubtel reports one amount for the whole checkout. With a single row that IS
+  // the row's amount; across a group each row keeps the share it was created with.
+  const useReportedAmount = rows.length === 1 && reported != null;
+
+  const partner = await loadPartnerForBooking(rows[0].partner_id);
+
+  // ── Mark every seat in this payment paid ───────────────────────────────────
+  for (const booking of unpaid) {
+    const finalAmount = useReportedAmount ? reported : booking.amount;
+    const update = { status: "success", paid_at: paidAt, amount: finalAmount };
+
+    if (partner) {
+      update.partner_commission = computeCommission(partner, finalAmount);
+      update.commission_status = "unpaid";
+    }
+
+    await supabase.from("bookings").update(update).eq("id", booking.id);
+    booking.amount = finalAmount; // keep the in-memory copy in step for the email
+  }
+
+  // ── Flip the seats, one read-modify-write per bus ──────────────────────────
+  const seatsByBus = new Map();
+  for (const booking of unpaid) {
+    if (!booking.bus_id || !booking.seat_id) continue;
+    if (!seatsByBus.has(booking.bus_id)) seatsByBus.set(booking.bus_id, []);
+    seatsByBus.get(booking.bus_id).push(booking);
+  }
+
+  for (const [busId, bookings] of seatsByBus) {
+    const { data: busRow } = await supabase.from("buses").select("seats").eq("id", busId).single();
+    if (!busRow?.seats) continue;
+
+    const claimed = new Map(bookings.map((b) => [b.seat_id, b.name || ""]));
+    let changed = false;
+    const updatedSeats = busRow.seats.map((seat) => {
+      if (!claimed.has(seat.id) || seat.status === "booked") return seat;
+      changed = true;
+      return { ...seat, status: "booked", bookedBy: claimed.get(seat.id) };
+    });
+
+    if (changed) {
+      await supabase.from("buses").update({ seats: updatedSeats }).eq("id", busId);
     }
   }
 
+  // ── The hold has done its job; the seats are `booked` now ──────────────────
+  await consumeSeatHolds(clientReference);
+
+  // ── One confirmation email per payment, not per seat ───────────────────────
+  const first = unpaid[0];
+  const seatLabel = unpaid.map((b) => b.seat_number ?? b.seat_id).join(", ");
+  const totalPaid =
+    useReportedAmount ? reported : unpaid.reduce((sum, b) => sum + (Number(b.amount) || 0), 0);
+
   try {
-    await sendBookingConfirmationEmail(booking.email, "Your UniGo Transport Booking Confirmation", {
-      name: booking.name,
-      email: booking.email,
-      phone: booking.phone,
-      from: booking.from_location,
-      to: booking.to_location,
-      departureTime: booking.departure_time,
-      seatId: booking.seat_id,
-      reference: clientReference,
-      amount: amount != null ? amount : booking.amount,
-      paid_at: new Date().toISOString(),
+    await sendBookingConfirmationEmail(first.email, "Your UniGo Transport Booking Confirmation", {
+      name: first.name,
+      email: first.email,
+      phone: first.phone,
+      from: first.from_location,
+      to: first.to_location,
+      departureTime: first.departure_time,
+      seatId: seatLabel,
+      reference: first.partner_ref || clientReference,
+      scanCode: clientReference,
+      amount: totalPaid,
+      paid_at: paidAt,
+      channelName: partner?.name || null,
     });
   } catch (emailErr) {
     console.error("Confirmation email error:", emailErr.message);
   }
+
+  await logBookingEvent({
+    reference: clientReference,
+    bookingId: first.id,
+    busId: first.bus_id,
+    type: EVENT.BOOKING_PAID,
+    channel: first.source || "unigo",
+    actor: "hubtel",
+    message: `Paid GH₵${Number(totalPaid || 0).toFixed(2)} — seat${unpaid.length === 1 ? "" : "s"} ${seatLabel} confirmed for ${first.name || "passenger"}.`,
+    meta: {
+      seatNumbers: unpaid.map((b) => b.seat_number),
+      amount: totalPaid,
+      partnerRef: first.partner_ref || null,
+      commission: partner ? unpaid.reduce((sum, b) => sum + computeCommission(partner, b.amount), 0) : null,
+    },
+  });
 }
 
-/** When return page polls while still pending, ask Hubtel if the client reference is paid (webhook may be late). */
-async function maybeSyncPendingBusBookingWithHubtel(reference) {
+/**
+ * When a return page polls while still pending, ask Hubtel if the client
+ * reference is paid (the webhook may be late or blocked).
+ * @param {{force?: boolean}} [options] bypass the poll throttle
+ */
+async function maybeSyncPendingBusBookingWithHubtel(reference, options = {}) {
+  if (options.force) lastHubtelStatusPoll.delete(reference);
+
   const now = Date.now();
   if (now - (lastHubtelStatusPoll.get(reference) || 0) < HUBTEL_STATUS_POLL_GAP_MS) return;
   lastHubtelStatusPoll.set(reference, now);
@@ -298,21 +450,45 @@ const handleCallback = async (req, res) => {
   const isSuccess = !explicitFail && (explicitSuccess || rcOk);
 
   try {
-    const { data: booking } = await supabase.from("bookings").select("*").eq("id", clientReference).single();
+    // Resolves a UniGo single-seat booking by id, or every seat of a partner
+    // checkout by group_ref — one webhook serves both channels.
+    const rows = await resolveBookingRows(clientReference);
 
-    if (!booking) {
+    if (rows.length === 0) {
       console.error("Callback: no booking found for", clientReference);
       return res.sendStatus(200);
     }
 
-    if (booking.status === "success") {
+    if (rows.every((row) => row.status === "success")) {
       return res.sendStatus(200);
     }
 
     if (isSuccess) {
       await applyBusBookingPaid(clientReference, amount);
     } else if (explicitFail) {
-      await supabase.from("bookings").update({ status: "failed" }).eq("id", clientReference);
+      const failing = rows.filter((row) => row.status !== "success");
+      const ids = failing.map((row) => row.id);
+      if (ids.length) {
+        await supabase.from("bookings").update({ status: "failed" }).in("id", ids);
+      }
+
+      // Put the seats straight back on sale rather than waiting for the hold
+      // to time out — the customer explicitly failed or cancelled.
+      await releaseSeatHolds(clientReference, {
+        reason: `payment-${status || "failed"}`,
+        channel: failing[0]?.source || "unigo",
+      });
+
+      await logBookingEvent({
+        reference: clientReference,
+        bookingId: failing[0]?.id,
+        busId: failing[0]?.bus_id,
+        type: EVENT.BOOKING_FAILED,
+        channel: failing[0]?.source || "unigo",
+        actor: "hubtel",
+        message: `Payment ${status || "failed"} — seats released.`,
+        meta: { status: statusRaw, responseCode: rc },
+      });
     }
   } catch (err) {
     console.error("Error handling Hubtel callback:", err.message);
@@ -548,4 +724,9 @@ module.exports = {
   handleCallback,
   getPaymentStatus,
   getTransactionStatus,
+  // Shared with the partner API so both channels use one Hubtel integration.
+  applyBusBookingPaid,
+  maybeSyncPendingBusBookingWithHubtel,
+  resolveBookingRows,
+  getPaymentCallbackUrl,
 };

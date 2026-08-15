@@ -28,4 +28,27 @@ if (!supabaseUrl || !supabaseKey) {
 
 const supabase = createClient(supabaseUrl, supabaseKey);
 
-module.exports = { supabase };
+/** Read the role out of the Supabase JWT without pulling in a JWT library. */
+function keyRole(key) {
+  try {
+    return JSON.parse(Buffer.from(key.split(".")[1], "base64").toString()).role;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `partners` has RLS with no anon policy (it stores API keys), so on the anon
+ * key every partner request fails to authenticate. Say so loudly at startup
+ * rather than letting it surface as mystery 401s.
+ */
+const usingServiceRole = keyRole(supabaseKey) === "service_role";
+if (!usingServiceRole) {
+  console.warn(
+    "[supabase] Connected with the ANON key. Partner channels will NOT work: `partners` " +
+      "is RLS-protected and unreadable by anon. Add SUPABASE_SERVICE_ROLE_KEY to " +
+      "backend/unigo-backend/.env (Supabase → Project Settings → API Keys → service_role)."
+  );
+}
+
+module.exports = { supabase, usingServiceRole };

@@ -6,7 +6,9 @@
     "test": "echo \"Error: no test specified\" && exit 1",
     "start": "node index.js",
     "dev": "nodemon index.js",
-    "hubtel:probe": "node scripts/hubtel-probe.js"
+    "hubtel:probe": "node scripts/hubtel-probe.js",
+    "partner:create": "node scripts/create-partner.js",
+    "partner:test": "node scripts/partner-flow-test.js"
   },
   "keywords": [],
   "author": "",
@@ -24,7 +26,8 @@
     "firebase-admin": "^13.3.0",
     "multer": "^2.1.1",
     "nodemailer": "^7.0.2",
-    "pdfkit": "^0.17.1"
+    "pdfkit": "^0.17.1",
+    "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "nodemon": "^3.1.14"

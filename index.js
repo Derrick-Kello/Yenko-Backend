@@ -8,6 +8,7 @@ const storageController = require("./controllers/storageController");
 const paymentRoutes = require("./routes/paymentRoutes");
 const busRoutes = require("./routes/busRoutes");
 const storageRoutes = require("./routes/storageRoutes");
+const partnerRoutes = require("./routes/partnerRoutes");
 
 const app = express();
 app.set("trust proxy", 1);
@@ -70,6 +71,8 @@ app.use(bodyParser.urlencoded({ extended: false, limit: "20mb" }));
 app.use("/api/payment", paymentRoutes);
 app.use("/api/bus", busRoutes);
 app.use("/api/storage", storageRoutes);
+// Partner channels (HostelHubb et al.) — key-authenticated, see middleware/partnerAuth.js
+app.use("/api/partner/v1", partnerRoutes);
 
 app.use((err, req, res, _next) => {
   console.error("Unhandled server error:", err.message);
