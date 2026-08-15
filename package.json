@@ -8,7 +8,8 @@
     "dev": "nodemon index.js",
     "hubtel:probe": "node scripts/hubtel-probe.js",
     "partner:create": "node scripts/create-partner.js",
-    "partner:test": "node scripts/partner-flow-test.js"
+    "partner:test": "node scripts/partner-flow-test.js",
+    "bookings:purge": "node scripts/purge-expired-bookings.js"
   },
   "keywords": [],
   "author": "",

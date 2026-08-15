@@ -20,13 +20,15 @@ const db = {
       pickup_date: "2026-09-12",
       pickup_time: "06:00",
       price: 45,
-      total_seats: 4,
+      total_seats: 6,
       booking_open: true,
       seats: [
         { id: "s1", number: 1, status: "available" },
         { id: "s2", number: 2, status: "available" },
         { id: "s3", number: 3, status: "booked", bookedBy: "Someone Else" },
         { id: "s4", number: 4, status: "available" },
+        { id: "s5", number: 5, status: "available" },
+        { id: "s6", number: 6, status: "available" },
       ],
     },
   ],
@@ -92,6 +94,12 @@ function makeQuery(table, mode, payload) {
       db[table] = db[table].map((r) => (ids.has(r.id) ? { ...r, ...clone(payload) } : r));
       return db[table].filter((r) => ids.has(r.id));
     }
+    if (mode === "delete") {
+      const matches = run();
+      const ids = new Set(matches.map((r) => r.id));
+      db[table] = db[table].filter((r) => !ids.has(r.id));
+      return matches;
+    }
     return run();
   };
 
@@ -137,6 +145,7 @@ const fakeSupabase = {
       insert: (payload) => makeQuery(table, "insert", Array.isArray(payload) ? payload : [payload]),
       update: (payload) => makeQuery(table, "update", payload),
       upsert: (payload) => makeQuery(table, "insert", Array.isArray(payload) ? payload : [payload]),
+      delete: () => makeQuery(table, "delete"),
     };
   },
 };
@@ -195,12 +204,23 @@ function check(label, condition, detail) {
   else { failures += 1; console.log(`  FAIL  ${label}${detail ? ` → ${detail}` : ""}`); }
 }
 
+/**
+ * `[].every()` is true, so "every row is X" against an empty result reports PASS
+ * when nothing was written at all. Require rows explicitly.
+ */
+function checkAll(label, rows, predicate, detail) {
+  const list = Array.isArray(rows) ? rows : [];
+  check(label, list.length > 0 && list.every(predicate), detail ?? `${list.length} rows`);
+}
+
 (async () => {
   console.log("\n── trips & seats ──");
   let res = mockRes();
   await partner.listTrips(req({ query: {} }), res);
   check("lists open trips", res.body.data.length === 1, JSON.stringify(res.body));
-  check("reports 3 seats available", res.body.data[0].seatsAvailable === 3, String(res.body.data[0].seatsAvailable));
+  // Derived from the fixture so adding seats later cannot silently break this.
+  const freeSeats = db.buses[0].seats.filter((s) => s.status !== "booked").length;
+  check(`reports ${freeSeats} seats available`, res.body.data[0].seatsAvailable === freeSeats, String(res.body.data[0].seatsAvailable));
   check("never exposes raw seats", !("seats" in res.body.data[0]));
 
   res = mockRes();
@@ -299,8 +319,10 @@ function check(label, condition, detail) {
   check("s1 shows as held", seatStates.s1 === "held", JSON.stringify(seatStates));
   check("s4 shows as held (site checkout)", seatStates.s4 === "held", JSON.stringify(seatStates));
   check("s3 still shows as booked", seatStates.s3 === "booked");
-  check("seatsAvailable excludes holds", res.body.data.trip.seatsAvailable === 0,
-    String(res.body.data.trip.seatsAvailable));
+  const expectedFree = res.body.data.seats.filter((x) => x.status === "available").length;
+  check("seatsAvailable excludes booked and held seats",
+    res.body.data.trip.seatsAvailable === expectedFree,
+    `trip says ${res.body.data.trip.seatsAvailable}, seat map says ${expectedFree}`);
 
   console.log("\n── check-seat respects holds ──");
   const busCtrl = require(path.join(BACKEND, "controllers", "busController.js"));
@@ -443,6 +465,77 @@ function check(label, condition, detail) {
   check("earnings counts 1 order", res.body.data.bookings === 1, JSON.stringify(res.body.data));
   check("earnings commission 9.18", res.body.data.commission === 9.18, String(res.body.data.commission));
   check("all owed is unpaid", res.body.data.commissionByStatus.unpaid === 9.18, JSON.stringify(res.body.data.commissionByStatus));
+
+  console.log("\n── unpaid checkout expires, and can be resumed ──");
+  const { expirePendingBookings, purgeExpiredBookings } = require(path.join(BACKEND, "utils", "expirePendingBookings.js"));
+
+  res = mockRes();
+  await partner.createBooking(req({ body: {
+    busId: "bus-1", seatIds: ["s5"], passenger: { name: "Abandoner", phone: "0244111111" },
+  } }), res);
+  const abandonedRef = res.body?.data?.groupRef;
+  check("pending booking created", res.statusCode === 201, JSON.stringify(res.body));
+  check("expiry deadline returned to the app", !!res.body?.data?.holdExpiresAt);
+
+  // Not yet due — the sweep must leave a live checkout alone.
+  await expirePendingBookings({ force: true });
+  check("a fresh checkout is NOT expired",
+    db.bookings.filter((b) => b.group_ref === abandonedRef).every((b) => b.status === "pending"));
+
+  // Age it past the TTL.
+  const longAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  db.bookings.filter((b) => b.group_ref === abandonedRef).forEach((b) => { b.created_at = longAgo; });
+
+  await expirePendingBookings({ force: true });
+  checkAll("timed-out checkout marked expired",
+    db.bookings.filter((b) => b.group_ref === abandonedRef), (b) => b.status === "expired",
+    JSON.stringify(db.bookings.filter((b) => b.group_ref === abandonedRef).map((b) => b.status)));
+  check("its seat hold was released",
+    !db.seat_holds.some((h) => h.reference === abandonedRef && h.status === "active"));
+  check("expiry logged",
+    db.booking_events.some((e) => e.reference === abandonedRef && e.type === "booking.expired"));
+
+  console.log("\n── the row is NOT deleted, so a late payment still resolves ──");
+  check("booking row still present",
+    db.bookings.some((b) => b.group_ref === abandonedRef), "row was deleted");
+
+  res = mockRes();
+  await partner.listBookings(req({ query: { partnerUserId: "smoke-none" } }), res);
+  check("expired checkouts hidden from the user's trips",
+    !(res.body?.data || []).some((b) => b.groupRef === abandonedRef));
+
+  console.log("\n── resume payment on an expired checkout ──");
+  res = mockRes();
+  await partner.startPayment(req({ params: { groupRef: abandonedRef } }), res);
+  check("resume returns a checkout url", res.status === 200 || res.statusCode === 200,
+    JSON.stringify(res.body));
+  checkAll("booking revived to pending",
+    db.bookings.filter((b) => b.group_ref === abandonedRef), (b) => b.status === "pending",
+    JSON.stringify(db.bookings.filter((b) => b.group_ref === abandonedRef).map((b) => b.status)));
+  check("hold re-acquired",
+    db.seat_holds.some((h) => h.reference === abandonedRef && h.status === "active"));
+  check("resume logged",
+    db.booking_events.some((e) => e.reference === abandonedRef && e.type === "booking.resumed"));
+  check("clock restarted (not still expired)",
+    new Date(db.bookings.find((b) => b.group_ref === abandonedRef).created_at).getTime() > Date.now() - 60000);
+
+  console.log("\n── resume fails cleanly when the seat is gone ──");
+  db.bookings.filter((b) => b.group_ref === abandonedRef).forEach((b) => { b.status = "expired"; });
+  await require(path.join(BACKEND, "utils", "seatHolds.js")).releaseSeatHolds(abandonedRef, { reason: "test" });
+  db.buses[0].seats.find((s) => s.id === "s5").status = "booked";
+  res = mockRes();
+  await partner.startPayment(req({ params: { groupRef: abandonedRef } }), res);
+  check("409 when the seat was resold", res.statusCode === 409, JSON.stringify(res.body));
+
+  console.log("\n── purge only removes long-expired rows ──");
+  const before = db.bookings.length;
+  await purgeExpiredBookings({ olderThanDays: 7 });
+  check("recently-expired rows survive the purge", db.bookings.length === before, `${before} -> ${db.bookings.length}`);
+  db.bookings.filter((b) => b.group_ref === abandonedRef)
+    .forEach((b) => { b.created_at = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString(); });
+  await purgeExpiredBookings({ olderThanDays: 7 });
+  check("month-old expired rows are purged",
+    !db.bookings.some((b) => b.group_ref === abandonedRef));
 
   console.log("\n── activity log ──");
   const events = db.booking_events.filter((e) => e.reference === groupRef);

@@ -18,6 +18,10 @@ const EVENT = {
   BOOKING_PAID: "booking.paid",
   BOOKING_FAILED: "booking.failed",
   BOOKING_CANCELLED: "booking.cancelled",
+  BOOKING_EXPIRED: "booking.expired",
+  BOOKING_RESUMED: "booking.resumed",
+  // Paid, but the seat was gone by the time the money landed — needs a human.
+  NEEDS_REFUND: "booking.needs_refund",
   COMMISSION_SETTLED: "commission.settled",
   // Emailing happens after the webhook has already returned, so its outcome is
   // recorded separately — a failed email never means a failed booking.

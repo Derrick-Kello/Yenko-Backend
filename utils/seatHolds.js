@@ -18,11 +18,20 @@ const { supabase } = require("./supabase");
 const { logBookingEvent, EVENT } = require("./bookingEvents");
 
 /**
- * How long a checkout may hold a seat. Long enough for a MoMo prompt, PIN entry
- * and network round trips; short enough that an abandoned checkout frees the
- * seat before the bus fills up.
+ * How long an unpaid checkout survives — the seat hold AND the pending booking
+ * expire on this same clock, deliberately.
+ *
+ * They must stay coupled. If the booking outlived its hold, the seat would be
+ * resold under a booking the customer still thinks is live; if the hold outlived
+ * the booking, a seat would sit blocked with nothing to release it.
+ *
+ * Long enough for a MoMo prompt, PIN entry and network round trips; short enough
+ * that an abandoned checkout frees the seat while the bus is still filling.
+ * Override with PENDING_CHECKOUT_TTL_MINUTES if 5 minutes proves too tight for
+ * MoMo on a bad network.
  */
-const HOLD_TTL_MS = 15 * 60 * 1000;
+const PENDING_TTL_MINUTES = Number(process.env.PENDING_CHECKOUT_TTL_MINUTES) || 5;
+const HOLD_TTL_MS = PENDING_TTL_MINUTES * 60 * 1000;
 
 /** Postgres unique-violation. Any other error is a real failure. */
 const UNIQUE_VIOLATION = "23505";
@@ -206,6 +215,7 @@ function isSeatSellable(seat, heldSeatIds) {
 
 module.exports = {
   HOLD_TTL_MS,
+  PENDING_TTL_MINUTES,
   expireStaleHolds,
   getHeldSeatIds,
   acquireSeatHolds,

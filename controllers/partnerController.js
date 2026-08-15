@@ -23,6 +23,8 @@ const {
   isSeatSellable,
 } = require("../utils/seatHolds");
 const { logBookingEvent, EVENT } = require("../utils/bookingEvents");
+const { expirePendingBookings } = require("../utils/expirePendingBookings");
+const { HOLD_TTL_MS, PENDING_TTL_MINUTES } = require("../utils/seatHolds");
 const {
   getHubtelAuth,
   getHubtelMerchantAccountNumber,
@@ -121,16 +123,33 @@ function groupStatus(rows) {
   if (statuses.every((s) => s === "success")) return "success";
   if (statuses.some((s) => s === "success")) return "partial";
   if (statuses.every((s) => s === "failed")) return "failed";
+  if (statuses.every((s) => s === "expired")) return "expired";
   return "pending";
+}
+
+/**
+ * When an unpaid checkout runs out. The app shows this as a live countdown, so
+ * the deadline has to come from the server rather than being guessed on device.
+ */
+function expiresAt(rows) {
+  const createdAt = rows[0]?.created_at;
+  if (!createdAt) return null;
+  return new Date(new Date(createdAt).getTime() + HOLD_TTL_MS).toISOString();
 }
 
 function groupPayload(rows) {
   const total = round2(rows.reduce((sum, r) => sum + (Number(r.amount) || 0), 0));
   const first = rows[0];
+  const status = groupStatus(rows);
   return {
     groupRef: first.group_ref,
     partnerRef: first.partner_ref,
-    status: groupStatus(rows),
+    status,
+    createdAt: first.created_at,
+    // Only meaningful while unpaid; null once paid so the app can't show a
+    // countdown against a confirmed seat.
+    expiresAt: status === "pending" ? expiresAt(rows) : null,
+    holdMinutes: PENDING_TTL_MINUTES,
     total,
     seatCount: rows.length,
     seatNumbers: rows.map((r) => r.seat_number).filter((n) => n != null),
@@ -199,6 +218,9 @@ const listTrips = async (req, res) => {
       .eq("booking_open", true);
 
     if (error) throw error;
+
+    // Free up seats from checkouts that timed out before reporting availability.
+    await expirePendingBookings();
 
     // One holds read for the whole list rather than per bus.
     const heldByBus = new Map();
@@ -439,6 +461,11 @@ const startPayment = async (req, res) => {
       return res.status(409).json({ success: false, error: "This booking is already paid.", status });
     }
 
+    // Resuming a checkout the customer abandoned or that timed out. The seats
+    // were released, so this only works if nobody else has taken them — which
+    // the hold acquisition below decides.
+    const resuming = status === "expired" || status === "failed";
+
     // A seat can be taken by another channel between create and pay.
     const { data: bus } = await supabase.from("buses").select("*").eq("id", rows[0].bus_id).maybeSingle();
     const busSeats = Array.isArray(bus?.seats) ? bus.seats : [];
@@ -467,6 +494,26 @@ const startPayment = async (req, res) => {
         success: false,
         error: "One of your seats was just taken. Please go back and choose again.",
         seatId: hold.conflictSeatId,
+      });
+    }
+
+    // Seats reclaimed — put the booking back in play and restart its clock, so
+    // the customer gets a fresh window rather than one that is already spent.
+    if (resuming) {
+      const revivedAt = new Date().toISOString();
+      await supabase
+        .from("bookings")
+        .update({ status: "pending", created_at: revivedAt, updated_at: revivedAt })
+        .in("id", rows.map((r) => r.id));
+
+      await logBookingEvent({
+        reference: groupRef,
+        busId: rows[0].bus_id,
+        type: EVENT.BOOKING_RESUMED,
+        channel: partner.slug,
+        actor: partner.slug,
+        message: `Customer resumed an ${status} checkout — seats reclaimed and the ${PENDING_TTL_MINUTES}-minute hold restarted.`,
+        meta: { partnerRef: rows[0].partner_ref, previousStatus: status },
       });
     }
 
@@ -576,6 +623,10 @@ const listBookings = async (req, res) => {
   }
 
   try {
+    // Retire anything that ran out of time before listing, so the user never
+    // sees a checkout they can no longer complete.
+    await expirePendingBookings();
+
     const { data, error } = await supabase
       .from("bookings")
       .select("*")
@@ -593,9 +644,10 @@ const listBookings = async (req, res) => {
       groups.get(key).push(row);
     }
 
+    const DEAD = new Set(["failed", "expired"]);
     const bookings = [...groups.values()]
-      // Abandoned checkouts are noise in a trips list.
-      .filter((rows) => groupStatus(rows) !== "failed")
+      // Abandoned and timed-out checkouts are noise in a trips list.
+      .filter((rows) => !DEAD.has(groupStatus(rows)))
       .map(groupPayload);
 
     return res.status(200).json({ success: true, data: bookings });
@@ -612,6 +664,10 @@ const getBooking = async (req, res) => {
   const { groupRef } = req.params;
 
   try {
+    // Reflect a timed-out checkout accurately rather than showing a live
+    // countdown against a hold that has already lapsed.
+    await expirePendingBookings();
+
     let group = await loadGroup(groupRef, partner.id);
     if (group.error) return res.status(500).json({ success: false, error: group.error });
     if (group.notFound) return res.status(404).json({ success: false, error: "Booking not found." });

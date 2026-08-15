@@ -245,6 +245,12 @@ async function resolveBookingRows(clientReference) {
   return byGroup || [];
 }
 
+/** Total actually paid across the rows in one checkout. */
+function totalPaidSoFar(rows, useReportedAmount, reported) {
+  if (useReportedAmount && reported != null) return reported;
+  return rows.reduce((sum, row) => sum + (Number(row.amount) || 0), 0);
+}
+
 /** Partner terms for the commission ledger. Null for direct UniGo bookings. */
 async function loadPartnerForBooking(partnerId) {
   if (!partnerId) return null;
@@ -298,6 +304,8 @@ async function applyBusBookingPaid(clientReference, amount) {
     seatsByBus.get(booking.bus_id).push(booking);
   }
 
+  const lostSeats = [];
+
   for (const [busId, bookings] of seatsByBus) {
     const { data: busRow } = await supabase.from("buses").select("seats").eq("id", busId).single();
     if (!busRow?.seats) continue;
@@ -305,7 +313,19 @@ async function applyBusBookingPaid(clientReference, amount) {
     const claimed = new Map(bookings.map((b) => [b.seat_id, b.name || ""]));
     let changed = false;
     const updatedSeats = busRow.seats.map((seat) => {
-      if (!claimed.has(seat.id) || seat.status === "booked") return seat;
+      if (!claimed.has(seat.id)) return seat;
+
+      // Already booked by someone else. Happens when a payment lands after this
+      // checkout expired and the seat went back on sale — rare, but it means we
+      // have taken money for a seat we cannot give.
+      if (seat.status === "booked") {
+        const owner = bookings.find((b) => b.seat_id === seat.id);
+        if (owner && seat.bookedBy && seat.bookedBy !== (owner.name || "")) {
+          lostSeats.push({ booking: owner, seat });
+        }
+        return seat;
+      }
+
       changed = true;
       return { ...seat, status: "booked", bookedBy: claimed.get(seat.id) };
     });
@@ -313,6 +333,32 @@ async function applyBusBookingPaid(clientReference, amount) {
     if (changed) {
       await supabase.from("buses").update({ seats: updatedSeats }).eq("id", busId);
     }
+  }
+
+  // Surface it loudly rather than letting a paid passenger discover it at the bus.
+  if (lostSeats.length > 0) {
+    console.error(
+      `[applyBusBookingPaid] PAID BUT SEAT UNAVAILABLE for ${clientReference}:`,
+      lostSeats.map((l) => l.seat.number ?? l.seat.id).join(", ")
+    );
+    await logBookingEvent({
+      reference: clientReference,
+      bookingId: lostSeats[0].booking.id,
+      busId: lostSeats[0].booking.bus_id,
+      type: EVENT.NEEDS_REFUND,
+      channel: lostSeats[0].booking.source || "unigo",
+      actor: "system",
+      message:
+        `Payment landed after the seat was resold — seat ${lostSeats
+          .map((l) => l.seat.number ?? l.seat.id)
+          .join(", ")} is taken. Refund or rebook this passenger.`,
+      meta: {
+        seatNumbers: lostSeats.map((l) => l.seat.number ?? l.seat.id),
+        passenger: lostSeats[0].booking.name,
+        phone: lostSeats[0].booking.phone,
+        amount: totalPaidSoFar(unpaid, useReportedAmount, reported),
+      },
+    });
   }
 
   // ── The hold has done its job; the seats are `booked` now ──────────────────
