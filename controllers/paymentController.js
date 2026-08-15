@@ -323,25 +323,8 @@ async function applyBusBookingPaid(clientReference, amount) {
   const totalPaid =
     useReportedAmount ? reported : unpaid.reduce((sum, b) => sum + (Number(b.amount) || 0), 0);
 
-  try {
-    await sendBookingConfirmationEmail(first.email, "Your UniGo Transport Booking Confirmation", {
-      name: first.name,
-      email: first.email,
-      phone: first.phone,
-      from: first.from_location,
-      to: first.to_location,
-      departureTime: first.departure_time,
-      seatId: seatLabel,
-      reference: first.partner_ref || clientReference,
-      scanCode: clientReference,
-      amount: totalPaid,
-      paid_at: paidAt,
-      channelName: partner?.name || null,
-    });
-  } catch (emailErr) {
-    console.error("Confirmation email error:", emailErr.message);
-  }
-
+  // Logged BEFORE the email, and awaited: this is the record that the money
+  // landed, so it must not depend on SMTP being reachable.
   await logBookingEvent({
     reference: clientReference,
     bookingId: first.id,
@@ -357,6 +340,49 @@ async function applyBusBookingPaid(clientReference, amount) {
       commission: partner ? unpaid.reduce((sum, b) => sum + computeCommission(partner, b.amount), 0) : null,
     },
   });
+
+  // Fire and forget. This runs inside Hubtel's webhook request, and an SMTP
+  // connection can take seconds or hang entirely — awaiting it delays the 200,
+  // which makes Hubtel time out and retry a payment we have already applied.
+  // The booking is complete without the email; the passenger can always pull
+  // the ticket from the app or the site.
+  sendBookingConfirmationEmail(first.email, "Your UniGo Transport Booking Confirmation", {
+    name: first.name,
+    email: first.email,
+    phone: first.phone,
+    from: first.from_location,
+    to: first.to_location,
+    departureTime: first.departure_time,
+    seatId: seatLabel,
+    reference: first.partner_ref || clientReference,
+    scanCode: clientReference,
+    amount: totalPaid,
+    paid_at: paidAt,
+    channelName: partner?.name || null,
+  })
+    .then(() =>
+      logBookingEvent({
+        reference: clientReference,
+        bookingId: first.id,
+        busId: first.bus_id,
+        type: EVENT.TICKET_EMAILED,
+        channel: first.source || "unigo",
+        actor: "system",
+        message: `Ticket emailed to ${first.email}.`,
+      })
+    )
+    .catch((emailErr) => {
+      console.error("Confirmation email error:", emailErr.message);
+      logBookingEvent({
+        reference: clientReference,
+        bookingId: first.id,
+        busId: first.bus_id,
+        type: EVENT.TICKET_EMAIL_FAILED,
+        channel: first.source || "unigo",
+        actor: "system",
+        message: `Could not email the ticket to ${first.email || "(no address)"}: ${emailErr.message}`,
+      });
+    });
 }
 
 /**

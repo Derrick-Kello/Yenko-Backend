@@ -19,6 +19,10 @@ const EVENT = {
   BOOKING_FAILED: "booking.failed",
   BOOKING_CANCELLED: "booking.cancelled",
   COMMISSION_SETTLED: "commission.settled",
+  // Emailing happens after the webhook has already returned, so its outcome is
+  // recorded separately — a failed email never means a failed booking.
+  TICKET_EMAILED: "ticket.emailed",
+  TICKET_EMAIL_FAILED: "ticket.email_failed",
 };
 
 /**
