@@ -170,9 +170,67 @@ async function requirePartnerSecret(req, res, next) {
   }
 }
 
+/**
+ * Portal token — the credential embedded in the link UniGo sends a partner.
+ *
+ * Read-only by construction: the routes behind it only ever SELECT, scoped to
+ * the partner the token resolves to. Unlike the API keys this is meant to be
+ * opened by a human in a browser, so it is deliberately not usable against the
+ * booking or payment endpoints.
+ */
+async function requirePortalToken(req, res, next) {
+  const token = String(req.params.token || "").trim();
+  if (!token || token.length < 20) {
+    return res.status(404).json({ success: false, error: "This link is not valid." });
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from("partners")
+      .select("*")
+      .eq("portal_token", token)
+      .maybeSingle();
+
+    if (error) {
+      console.error("[partnerAuth] portal lookup failed:", error.message);
+
+      // The column only arrives with supabase-migration-partner-portal.sql, and
+      // "could not open this link" would send an operator hunting in the wrong place.
+      if (/portal_token.*does not exist/i.test(error.message)) {
+        return res.status(503).json({
+          success: false,
+          error:
+            "Partner portals are not set up on this server yet. Run supabase-migration-partner-portal.sql.",
+        });
+      }
+
+      return res.status(500).json({ success: false, error: "Could not open this link." });
+    }
+
+    // 404 rather than 401: a revoked link should look indistinguishable from one
+    // that never existed, so a stale link cannot be used to probe for partners.
+    if (!data) {
+      return res.status(404).json({ success: false, error: "This link is no longer valid." });
+    }
+    if (!data.is_active) {
+      return res.status(403).json({
+        success: false,
+        error: "This partner account is inactive. Please contact UniGo.",
+      });
+    }
+
+    req.partner = data;
+    next();
+  } catch (err) {
+    console.error("[partnerAuth] portal error:", err.message);
+    return res.status(500).json({ success: false, error: "Could not open this link." });
+  }
+}
+
 module.exports = {
   requirePartnerKey,
   requirePartnerSecret,
+  requirePortalToken,
   rateLimit,
   clearPartnerCache,
   sha256,

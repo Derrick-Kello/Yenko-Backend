@@ -23,6 +23,8 @@ const EVENT = {
   // Paid, but the seat was gone by the time the money landed — needs a human.
   NEEDS_REFUND: "booking.needs_refund",
   COMMISSION_SETTLED: "commission.settled",
+  // Partner reissued their own secret key from the portal.
+  PARTNER_SECRET_ROTATED: "partner.secret_rotated",
   // Emailing happens after the webhook has already returned, so its outcome is
   // recorded separately — a failed email never means a failed booking.
   TICKET_EMAILED: "ticket.emailed",

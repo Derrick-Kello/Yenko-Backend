@@ -10,6 +10,8 @@
  * webhook.
  */
 const axios = require("axios");
+const fs = require("fs").promises;
+const path = require("path");
 const crypto = require("crypto");
 const { supabase } = require("../utils/supabase");
 const { getFrontendBase } = require("../utils/frontendUrl");
@@ -826,7 +828,250 @@ const getEarnings = async (req, res) => {
   }
 };
 
+// ─── GET /portal/:token ───────────────────────────────────────────────────────
+
+/**
+ * Everything a partner sees about themselves, behind one link.
+ *
+ * Scoping happens here, on the server, and cannot be widened from the browser.
+ * That matters more than usual: `bookings` is readable by the Supabase anon key
+ * (see supabase-schema.sql), so a client-side portal would leak every partner's
+ * bookings to every other partner.
+ *
+ * The publishable key is included because it is meant to live in their app. The
+ * secret key is NOT — only its hash exists, and it is unrecoverable by design.
+ */
+const getPortal = async (req, res) => {
+  const partner = req.partner;
+  const { from, to } = req.query;
+
+  try {
+    await expirePendingBookings();
+
+    let query = supabase
+      .from("bookings")
+      .select("*")
+      .eq("partner_id", partner.id)
+      .order("created_at", { ascending: false });
+
+    if (from) query = query.gte("created_at", String(from));
+    if (to) query = query.lte("created_at", String(to));
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    const rows = data || [];
+
+    // Collapse seats into the checkouts they were sold in.
+    const groups = new Map();
+    for (const row of rows) {
+      const key = row.group_ref || row.id;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(row);
+    }
+
+    const orders = [...groups.values()].map((groupRows) => {
+      const first = groupRows[0];
+      const status = groupStatus(groupRows);
+      return {
+        reference: first.partner_ref || first.group_ref || first.id,
+        status,
+        createdAt: first.created_at,
+        paidAt: first.paid_at,
+        passenger: first.name,
+        from: canonicalizeEndpoint(first.from_location),
+        to: canonicalizeEndpoint(first.to_location),
+        departureTime: first.departure_time || "",
+        seatCount: groupRows.length,
+        seatNumbers: groupRows.map((r) => r.seat_number).filter((n) => n != null),
+        gross: round2(groupRows.reduce((sum, r) => sum + (Number(r.amount) || 0), 0)),
+        commission: round2(
+          groupRows.reduce((sum, r) => sum + (Number(r.partner_commission) || 0), 0)
+        ),
+        commissionStatus: first.commission_status || null,
+      };
+    });
+
+    const paid = orders.filter((o) => o.status === "success");
+    const commissionByStatus = { unpaid: 0, invoiced: 0, settled: 0 };
+    for (const order of paid) {
+      const bucket = String(order.commissionStatus || "unpaid").toLowerCase();
+      if (bucket in commissionByStatus) commissionByStatus[bucket] += order.commission;
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        partner: {
+          name: partner.name,
+          slug: partner.slug,
+          publishableKey: partner.publishable_key,
+          commission: {
+            type: partner.commission_type,
+            value: Number(partner.commission_value) || 0,
+          },
+          keyReissues: {
+            used: Number(partner.key_rotations_used) || 0,
+            limit: Number(partner.key_rotation_limit) || 3,
+            remaining: Math.max(0, (Number(partner.key_rotation_limit) || 3) - (Number(partner.key_rotations_used) || 0)),
+          },
+        },
+        stats: {
+          currency: "GHS",
+          orders: paid.length,
+          seatsSold: paid.reduce((sum, o) => sum + o.seatCount, 0),
+          gross: round2(paid.reduce((sum, o) => sum + o.gross, 0)),
+          commission: round2(paid.reduce((sum, o) => sum + o.commission, 0)),
+          commissionByStatus: {
+            unpaid: round2(commissionByStatus.unpaid),
+            invoiced: round2(commissionByStatus.invoiced),
+            settled: round2(commissionByStatus.settled),
+          },
+          // Abandoned checkouts are the partner's own funnel problem to see.
+          abandoned: orders.filter((o) => o.status === "expired" || o.status === "failed").length,
+        },
+        orders,
+      },
+    });
+  } catch (error) {
+    console.error("[partner] getPortal:", error.message);
+    return res.status(500).json({ success: false, error: "Could not load your dashboard." });
+  }
+};
+
+// ─── GET /portal/:token/agent-prompt.md ───────────────────────────────────────
+
+/**
+ * A self-contained brief a partner can hand to a coding agent.
+ *
+ * Served rather than linked so it always matches the API this server actually
+ * exposes — a stale copy pasted into someone's repo is worse than none.
+ */
+/**
+ * Serve one of the partner-facing markdown documents.
+ *
+ * Served by the API rather than hosted separately so the docs a partner reads
+ * always describe the API actually running — a copy that drifts is worse than
+ * no copy. `?download=1` forces a file save instead of inline rendering.
+ */
+const PARTNER_DOCS = {
+  "integration-guide": {
+    file: "integration-guide.md",
+    filename: "unigo-integration-guide.md",
+  },
+  "agent-prompt": {
+    file: "agent-prompt.md",
+    filename: "unigo-integration-prompt.md",
+  },
+};
+
+const getPartnerDoc = (docKey) => async (req, res) => {
+  const doc = PARTNER_DOCS[docKey];
+  if (!doc) return res.status(404).json({ success: false, error: "Unknown document." });
+
+  try {
+    const markdown = await fs.readFile(
+      path.join(__dirname, "..", "partner-assets", doc.file),
+      "utf8"
+    );
+
+    res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+    if (req.query.download === "1") {
+      res.setHeader("Content-Disposition", `attachment; filename="${doc.filename}"`);
+    }
+    return res.status(200).send(markdown);
+  } catch (error) {
+    console.error(`[partner] getPartnerDoc(${docKey}):`, error.message);
+    return res.status(500).json({ success: false, error: "Could not load this document." });
+  }
+};
+
+// ─── POST /portal/:token/rotate-secret ────────────────────────────────────────
+
+/**
+ * Reissue the partner's secret key, from their own portal.
+ *
+ * Only the sha256 is stored, so a lost secret is genuinely unrecoverable — this
+ * is the only way to get a working one back without a human at UniGo.
+ *
+ * Capped (default 3). Rotating invalidates the previous secret immediately, so
+ * an integration rotating repeatedly is a bug worth surfacing rather than a
+ * workflow to support silently.
+ *
+ * The PUBLISHABLE key is intentionally not rotatable here: it is displayed in
+ * the portal so it cannot be lost, and rotating it breaks the partner's shipped
+ * app until they release a new build.
+ */
+const rotatePortalSecret = async (req, res) => {
+  const partner = req.partner;
+
+  const used = Number(partner.key_rotations_used) || 0;
+  const limit = Number(partner.key_rotation_limit) || 3;
+
+  if (used >= limit) {
+    return res.status(429).json({
+      success: false,
+      error: `You've used all ${limit} secret key reissues. Contact UniGo to have your keys reset.`,
+      data: { used, limit, remaining: 0 },
+    });
+  }
+
+  try {
+    const secretKey = `sk_live_${String(partner.slug).replace(/[^a-z0-9]/gi, "").slice(0, 8)}_${crypto
+      .randomBytes(18)
+      .toString("hex")}`;
+    const secretKeyHash = crypto.createHash("sha256").update(secretKey).digest("hex");
+    const now = new Date().toISOString();
+
+    const { error } = await supabase
+      .from("partners")
+      .update({
+        secret_key_hash: secretKeyHash,
+        key_rotations_used: used + 1,
+        secret_key_rotated_at: now,
+        updated_at: now,
+      })
+      .eq("id", partner.id);
+
+    if (error) {
+      if (/key_rotations_used.*does not exist/i.test(error.message)) {
+        return res.status(503).json({
+          success: false,
+          error: "Self-serve key reissue is not set up on this server yet. Contact UniGo.",
+        });
+      }
+      throw error;
+    }
+
+    await logBookingEvent({
+      reference: `partner:${partner.slug}`,
+      type: EVENT.PARTNER_SECRET_ROTATED,
+      channel: partner.slug,
+      actor: "partner-portal",
+      message: `${partner.name} reissued their secret key from the partner portal (${used + 1} of ${limit}).`,
+      meta: { used: used + 1, limit },
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        // Shown once. Only the hash is stored, so this cannot be retrieved again.
+        secretKey,
+        used: used + 1,
+        limit,
+        remaining: limit - (used + 1),
+      },
+    });
+  } catch (error) {
+    console.error("[partner] rotatePortalSecret:", error.message);
+    return res.status(500).json({ success: false, error: "Could not reissue your secret key." });
+  }
+};
+
 module.exports = {
+  getPortal,
+  getPartnerDoc,
+  rotatePortalSecret,
   listLocations,
   listTrips,
   getTripSeats,
