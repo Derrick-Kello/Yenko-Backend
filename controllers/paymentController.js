@@ -26,6 +26,7 @@ const {
 } = require("../utils/seatHolds");
 const { logBookingEvent, EVENT } = require("../utils/bookingEvents");
 const { buildTicketPdf, ticketFromBookingRows } = require("../utils/ticketPdf");
+const { findActiveAgent, loadAgentById } = require("../utils/agents");
 
 /** Public URL Hubtel POSTs to when payment completes. Must be reachable from the internet (use ngrok locally). */
 const getPaymentCallbackUrl = (req) => {
@@ -33,6 +34,23 @@ const getPaymentCallbackUrl = (req) => {
   if (explicit) return explicit.replace(/\/$/, "");
   return `${req.protocol}://${req.get("host")}/api/payment/callback`;
 };
+
+/** Columns added by supabase-migration-agent-referrals.sql. */
+const AGENT_COLUMNS = ["referral_code", "agent_id"];
+
+/**
+ * Upsert a site booking row. If the agent columns have not been migrated yet,
+ * retry without them so payments never break on a missing migration.
+ */
+async function upsertSiteBooking(row) {
+  const first = await supabase.from("bookings").upsert(row);
+  const message = first.error?.message || "";
+  if (!first.error || !AGENT_COLUMNS.some((col) => message.includes(col))) return first;
+  console.warn("bookings agent columns missing; run supabase-migration-agent-referrals.sql. Saving without them.");
+  const rest = { ...row };
+  for (const col of AGENT_COLUMNS) delete rest[col];
+  return supabase.from("bookings").upsert(rest);
+}
 
 // ─── Initiate Hubtel Checkout ─────────────────────────────────────────────────
 
@@ -54,7 +72,7 @@ const initiatePayment = async (req, res) => {
       });
     }
 
-    const { from, to, bus, seat, passengerDetails, promoCode, discount } = bookingData;
+    const { from, to, bus, seat, passengerDetails, promoCode, discount, referralCode } = bookingData;
 
     // Claim the seat before sending the user to Hubtel. Partner apps sell from
     // the same pool at the same time, so this is what stops a double sale in the
@@ -75,8 +93,11 @@ const initiatePayment = async (req, res) => {
       }
     }
 
+    // Unknown or inactive codes are dropped here, so only real agents get credit.
+    const agent = await findActiveAgent(referralCode);
+
     // Persist a pending booking so the callback can finalize it
-    const { error: upsertErr } = await supabase.from("bookings").upsert({
+    const { error: upsertErr } = await upsertSiteBooking({
       id: clientReference,
       reference: clientReference,
       email: passengerDetails?.email || "",
@@ -91,6 +112,8 @@ const initiatePayment = async (req, res) => {
       amount: Number(totalAmount),
       promo_code: promoCode || null,
       discount: discount || null,
+      referral_code: agent?.code || null,
+      agent_id: agent?.id || null,
       status: "pending",
       created_at: new Date().toISOString(),
     });
@@ -281,6 +304,8 @@ async function applyBusBookingPaid(clientReference, amount) {
   const useReportedAmount = rows.length === 1 && reported != null;
 
   const partner = await loadPartnerForBooking(rows[0].partner_id);
+  // Frozen at sale time like partner commission: changing an agent's rate later never rewrites history.
+  const agent = await loadAgentById(rows[0].agent_id);
 
   // ── Mark every seat in this payment paid ───────────────────────────────────
   for (const booking of unpaid) {
@@ -290,6 +315,10 @@ async function applyBusBookingPaid(clientReference, amount) {
     if (partner) {
       update.partner_commission = computeCommission(partner, finalAmount);
       update.commission_status = "unpaid";
+    }
+    if (agent) {
+      update.agent_commission = computeCommission(agent, finalAmount);
+      update.agent_commission_status = "unpaid";
     }
 
     await supabase.from("bookings").update(update).eq("id", booking.id);
@@ -702,8 +731,13 @@ const getTicketPdf = async (req, res) => {
     }
 
     const partner = await loadPartnerForBooking(paidRows[0].partner_id);
+    const { data: bus } = await supabase
+      .from("buses")
+      .select("name, type, pickup_date")
+      .eq("id", paidRows[0].bus_id)
+      .maybeSingle();
     const pdf = await buildTicketPdf(
-      ticketFromBookingRows(paidRows, { channelName: partner?.name || null })
+      ticketFromBookingRows(paidRows, { channelName: partner?.name || null, bus })
     );
 
     const filename = `unigo-ticket-${paidRows[0].partner_ref || reference}.pdf`;
@@ -761,7 +795,7 @@ const complimentaryBooking = async (req, res) => {
     return res.status(400).json({ success: false, error: "bookingData must be a JSON object." });
   }
 
-  const { from, to, bus, seat, passengerDetails, promoCode, discount } = bookingData;
+  const { from, to, bus, seat, passengerDetails, promoCode, discount, referralCode } = bookingData;
   const promoCheck = await validate100PercentPromo(promoCode);
   if (!promoCheck.ok) {
     return res.status(400).json({ success: false, error: promoCheck.message });
@@ -794,7 +828,9 @@ const complimentaryBooking = async (req, res) => {
     const savedDiscount =
       discount != null && Number.isFinite(Number(discount)) ? Number(discount) : basePrice;
 
-    const { error: upsertErr } = await supabase.from("bookings").upsert({
+    const agent = await findActiveAgent(referralCode);
+
+    const { error: upsertErr } = await upsertSiteBooking({
       id: ref,
       reference: ref,
       email: passengerDetails?.email || "",
@@ -809,6 +845,8 @@ const complimentaryBooking = async (req, res) => {
       amount: 0,
       promo_code: promoCheck.promo.code,
       discount: savedDiscount > 0 ? savedDiscount : null,
+      referral_code: agent?.code || null,
+      agent_id: agent?.id || null,
       status: "pending",
       created_at: new Date().toISOString(),
     });

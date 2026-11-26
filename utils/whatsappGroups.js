@@ -43,6 +43,10 @@ const groupLinks = {
     "Kumasi KNUST Campus - Tema/Ashiaman": "https://chat.whatsapp.com/BrwxTclBwxvFdgKIQrmKtV?mode=ems_copy_c",
     "Tema/Ashiaman - Kumasi KNUST Campus": "https://chat.whatsapp.com/BrwxTclBwxvFdgKIQrmKtV?mode=ems_copy_c",
 
+    // Kumasi ↔ Spintex/Nungua
+    "Kumasi KNUST Campus - Spintex/Nungua": "https://chat.whatsapp.com/BrwxTclBwxvFdgKIQrmKtV?mode=ems_copy_c",
+    "Spintex/Nungua - Kumasi KNUST Campus": "https://chat.whatsapp.com/BrwxTclBwxvFdgKIQrmKtV?mode=ems_copy_c",
+
     // Obuasi ↔ Accra Circle (special case)
     "Obuasi KNUST Campus - Accra Circle": "https://chat.whatsapp.com/BrwxTclBwxvFdgKIQrmKtV?mode=ems_copy_c",
     "Accra Circle - Obuasi KNUST Campus": "https://chat.whatsapp.com/BrwxTclBwxvFdgKIQrmKtV?mode=ems_copy_c",

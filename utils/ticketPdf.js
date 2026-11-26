@@ -11,8 +11,9 @@ const PDFDocument = require("pdfkit");
 const QRCode = require("qrcode");
 
 const colors = {
-  darkBlue: "#1e40af",
-  lightBlue: "#3b82f6",
+  // UniGo brand teal (matches the site palette in frontend/unigo-site/src/index.css)
+  darkBlue: "#0A3B44",
+  lightBlue: "#00A9C4",
   yellow: "#fbbf24",
   white: "#ffffff",
   gray: "#6b7280",
@@ -20,19 +21,16 @@ const colors = {
   black: "#000000",
 };
 
-/** ISO timestamps are unreadable on a printed ticket. Non-ISO input passes through. */
-function formatTimestamp(value) {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  return date.toLocaleString("en-GB", {
-    day: "2-digit",
+/** "2026-12-18" → "Fri, 18 Dec 2026"; anything else passes through. */
+function formatTravelDate(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value || ""));
+  if (!m) return value || null;
+  return new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).toLocaleDateString("en-GB", {
+    weekday: "short",
+    day: "numeric",
     month: "short",
     year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-    timeZone: "Africa/Accra",
+    timeZone: "UTC",
   });
 }
 
@@ -55,33 +53,33 @@ async function qrPngBuffer(text) {
 /**
  * Normalize the DB rows of one payment into a ticket.
  * @param {Array<object>} rows  `bookings` rows sharing a group_ref (or a single row)
- * @param {{channelName?: string}} [options]
+ * @param {{channelName?: string, bus?: object|null}} [options]  `bus` is the `buses` row, for name and travel date
  */
 function ticketFromBookingRows(rows, options = {}) {
   const first = rows[0];
+  const bus = options.bus || null;
   return {
     reference: first.partner_ref || first.reference || first.id,
     scanCode: first.group_ref || first.id,
     passengerName: first.name,
-    email: first.email,
-    phone: first.phone,
+    busName: [bus?.name, bus?.type].filter(Boolean).join(" · ") || null,
+    travelDate: formatTravelDate(bus?.pickup_date),
     from: first.from_location,
     to: first.to_location,
     departureTime: first.departure_time,
     seatLabel: rows.map((r) => r.seat_number ?? r.seat_id).join(", "),
     seatCount: rows.length,
     amount: rows.reduce((sum, r) => sum + (Number(r.amount) || 0), 0),
-    paidAt: first.paid_at,
     channelName: options.channelName || null,
   };
 }
 
 /**
  * @param {{
- *   reference: string, scanCode?: string, passengerName?: string, email?: string,
- *   phone?: string, from?: string, to?: string, departureTime?: string,
- *   seatLabel?: string, seatCount?: number, amount?: number|string,
- *   paidAt?: string, channelName?: string|null
+ *   reference: string, scanCode?: string, passengerName?: string,
+ *   busName?: string|null, travelDate?: string|null, from?: string, to?: string,
+ *   departureTime?: string, seatLabel?: string, seatCount?: number,
+ *   amount?: number|string, channelName?: string|null
  * }} ticket
  * @returns {Promise<Buffer>}
  */
@@ -142,22 +140,34 @@ async function buildTicketPdf(ticket) {
     const rightLabelWidth = 80;
     const rightValueWidth = 105;
 
-    let currentY = startY;
-    currentY += drawField("Student Name:", ticket.passengerName, leftColX, currentY, leftLabelWidth, leftValueWidth) + padding;
-    currentY += drawField("Email:", ticket.email, leftColX, currentY, leftLabelWidth, leftValueWidth) + padding;
-    currentY += drawField("Phone:", ticket.phone, leftColX, currentY, leftLabelWidth, leftValueWidth) + padding;
-    currentY += drawField("Amount Paid:", `GHC ${text(ticket.amount)}`, leftColX, currentY, leftLabelWidth, leftValueWidth) + padding;
-    const leftBottom = currentY;
-
     const seatLabelText = Number(ticket.seatCount) > 1 ? "Seats:" : "Seat:";
+    const amount = Number(ticket.amount);
+    const amountText = Number.isFinite(amount) ? `GHC ${amount.toFixed(2)}` : `GHC ${text(ticket.amount)}`;
 
-    currentY = startY;
-    currentY += drawField("From:", ticket.from, rightColX, currentY, rightLabelWidth, rightValueWidth) + padding;
-    currentY += drawField("To:", ticket.to, rightColX, currentY, rightLabelWidth, rightValueWidth) + padding;
-    currentY += drawField("Departure:", ticket.departureTime, rightColX, currentY, rightLabelWidth, rightValueWidth) + padding;
-    currentY += drawField(seatLabelText, ticket.seatLabel, rightColX, currentY, rightLabelWidth, rightValueWidth) + padding;
-    currentY += drawField("Paid:", formatTimestamp(ticket.paidAt), rightColX, currentY, rightLabelWidth, rightValueWidth);
-    const rightBottom = currentY;
+    // The ticket carries only the passenger, the bus and what was paid.
+    const leftFields = [
+      ["Passenger:", ticket.passengerName],
+      ["Amount Paid:", amountText],
+      [seatLabelText, ticket.seatLabel],
+    ];
+    const rightFields = [
+      ["From:", ticket.from],
+      ["To:", ticket.to],
+      ["Bus:", ticket.busName],
+      ["Date:", ticket.travelDate],
+      ["Departure:", ticket.departureTime],
+    ].filter(([label, value]) => (label !== "Bus:" && label !== "Date:") || value);
+
+    const drawColumn = (fields, x, labelWidth, valueWidth) => {
+      let y = startY;
+      for (const [label, value] of fields) {
+        y += drawField(label, value, x, y, labelWidth, valueWidth) + padding;
+      }
+      return y;
+    };
+
+    const leftBottom = drawColumn(leftFields, leftColX, leftLabelWidth, leftValueWidth);
+    const rightBottom = drawColumn(rightFields, rightColX, rightLabelWidth, rightValueWidth);
 
     // ── QR ───────────────────────────────────────────────────────────────────
     if (qr) {
