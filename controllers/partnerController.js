@@ -756,7 +756,12 @@ const getTicketPdf = async (req, res) => {
       });
     }
 
-    const pdf = await buildTicketPdf(ticketFromBookingRows(paidRows, { channelName: partner.name }));
+    const { data: bus } = await supabase
+      .from("buses")
+      .select("name, type, pickup_date")
+      .eq("id", paidRows[0].bus_id)
+      .maybeSingle();
+    const pdf = await buildTicketPdf(ticketFromBookingRows(paidRows, { channelName: partner.name, bus }));
 
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Content-Length", pdf.length);

@@ -101,7 +101,7 @@ curl -H "X-Partner-Key: $PK" "$BASE/locations"
 ```jsonc
 { "success": true, "data": {
   "origins":      ["KNUST-Gaza/Wilkado", "KNUST-Parade Grounds", "KNUST-Ultimate/Bomso"],
-  "destinations": ["Accra Circle", "Adenta/Madina", "Kasoa/Ablekuma", "Tema/Ashiaman"],
+  "destinations": ["Accra Circle", "Adenta/Madina", "Kasoa/Ablekuma", "Tema/Ashiaman", "Spintex/Nungua"],
   "all":          [ ... ]
 }}
 ```

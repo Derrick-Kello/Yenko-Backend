@@ -5,10 +5,12 @@ const cors = require("cors");
 const bodyParser = require("body-parser");
 const paymentController = require("./controllers/paymentController");
 const storageController = require("./controllers/storageController");
+const { lookupAgentHandler } = require("./utils/agents");
 const paymentRoutes = require("./routes/paymentRoutes");
 const busRoutes = require("./routes/busRoutes");
 const storageRoutes = require("./routes/storageRoutes");
-const partnerRoutes = require("./routes/partnerRoutes");
+// Partner program revoked (kept, not deleted). Re-enable by restoring these two lines:
+// const partnerRoutes = require("./routes/partnerRoutes");
 
 const app = express();
 app.set("trust proxy", 1);
@@ -71,8 +73,10 @@ app.use(bodyParser.urlencoded({ extended: false, limit: "20mb" }));
 app.use("/api/payment", paymentRoutes);
 app.use("/api/bus", busRoutes);
 app.use("/api/storage", storageRoutes);
-// Partner channels (HostelHubb et al.) — key-authenticated, see middleware/partnerAuth.js
-app.use("/api/partner/v1", partnerRoutes);
+// Checkout confirms an agent referral code; returns only the agent's public name.
+app.get("/api/agents/:code", lookupAgentHandler);
+// Partner channels (HostelHubb et al.) revoked: every /api/partner/v1 call now 404s.
+// app.use("/api/partner/v1", partnerRoutes);
 
 app.use((err, req, res, _next) => {
   console.error("Unhandled server error:", err.message);

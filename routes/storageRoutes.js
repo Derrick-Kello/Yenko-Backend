@@ -6,6 +6,7 @@ const {
   initiateStoragePayment,
   getStoragePaymentStatus,
   updateStorageBookingStatus,
+  updateStorageBookingDates,
 } = require("../controllers/storageController");
 
 const router = express.Router();
@@ -28,5 +29,6 @@ router.post("/initiate-payment", initiateStoragePayment);
 // POST /api/storage/payment-callback is registered in index.js with raw body parser.
 router.get("/payment-status/:reference", getStoragePaymentStatus);
 router.patch("/bookings/:id/status", updateStorageBookingStatus);
+router.patch("/bookings/:id/dates", updateStorageBookingDates);
 
 module.exports = router;
