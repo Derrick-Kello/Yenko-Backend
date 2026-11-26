@@ -59,6 +59,203 @@ const deleteImage = async (req, res) => {
   }
 };
 
+// ─── Storage windows (strict pickup + delivery dates) ─────────────────────────
+
+// An unfinished checkout holds its spot for this long, then releases it.
+const PENDING_HOLD_MS = 30 * 60 * 1000;
+
+const toISODate = (value) => {
+  if (!value) return null;
+  const s = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const dt = new Date(s);
+  return Number.isNaN(dt.getTime()) ? null : dt.toISOString().slice(0, 10);
+};
+
+const todayISO = () => new Date().toISOString().slice(0, 10);
+
+/** First and last day we collect for a window. Single-day windows share both. */
+const pickupRange = (schedule) => {
+  const start = toISODate(schedule?.pickup_date);
+  const end = toISODate(schedule?.pickup_end_date) || start;
+  return { start, end: end < start ? start : end };
+};
+
+/** Add whole days to a YYYY-MM-DD string without tripping over timezones. */
+const addDays = (iso, n) => {
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + n);
+  return dt.toISOString().slice(0, 10);
+};
+
+/** Every day a student may still be collected on, soonest first. */
+const selectablePickupDays = (schedule, today = todayISO()) => {
+  const { start, end } = pickupRange(schedule);
+  if (!start) return [];
+  const days = [];
+  for (let day = start; day <= end; day = addDays(day, 1)) {
+    if (day >= today) days.push(day);
+  }
+  return days;
+};
+
+/** Bookings currently holding a spot in a window. */
+async function countHeldSpots(scheduleId, exceptReference) {
+  const { data, error } = await supabase
+    .from("storage_bookings")
+    .select("id, status, created_at")
+    .eq("schedule_id", scheduleId);
+
+  if (error) throw error;
+
+  const cutoff = Date.now() - PENDING_HOLD_MS;
+  return (data || []).filter((b) => {
+    if (exceptReference && b.id === exceptReference) return false;
+    const status = String(b.status || "").toLowerCase();
+    if (["confirmed", "active", "completed"].includes(status)) return true;
+    if (status !== "pending") return false;
+    return new Date(b.created_at).getTime() > cutoff;
+  }).length;
+}
+
+/**
+ * Students may only book a published window, and only while it is open.
+ * The site enforces this too, but the site is not the authority — a stale tab
+ * or a hand-rolled request must not get an out-of-band date.
+ *
+ * When the window publishes a range of pickup days the student picks one, so
+ * that choice is validated here too and returned as `pickupDate`.
+ *
+ * Resolves to { ok: true, window, pickupDate } or { ok: false, status, response }.
+ */
+async function resolveStorageWindow(bookingData, clientReference) {
+  const scheduleId = bookingData.scheduleId ?? bookingData.schedule_id;
+
+  if (!scheduleId) {
+    return {
+      ok: false,
+      status: 400,
+      response: {
+        error: "Please choose a pickup and delivery window.",
+        detail: "bookingData.scheduleId is required.",
+      },
+    };
+  }
+
+  const { data: schedule, error } = await supabase
+    .from("storage_schedules")
+    .select("*")
+    .eq("id", scheduleId)
+    .single();
+
+  if (error || !schedule) {
+    return {
+      ok: false,
+      status: 400,
+      response: {
+        error: "That storage window no longer exists. Please choose another one.",
+        detail: error?.message || `No storage_schedules row for id ${scheduleId}.`,
+      },
+    };
+  }
+
+  if (!schedule.is_active) {
+    return {
+      ok: false,
+      status: 409,
+      response: {
+        error: "That storage window is no longer available. Please choose another one.",
+        detail: "Schedule is inactive.",
+      },
+    };
+  }
+
+  // With no explicit deadline, bookings stay open while the van is still
+  // running — that is the last day of the pickup range, not the first.
+  const deadline = toISODate(schedule.booking_deadline) || pickupRange(schedule).end;
+  if (deadline && deadline < todayISO()) {
+    return {
+      ok: false,
+      status: 409,
+      response: {
+        error: "Bookings for that storage window have closed. Please choose another one.",
+        detail: `Booking deadline was ${deadline}.`,
+      },
+    };
+  }
+
+  if (schedule.capacity != null) {
+    let held;
+    try {
+      held = await countHeldSpots(schedule.id, clientReference);
+    } catch (e) {
+      return {
+        ok: false,
+        status: 500,
+        response: {
+          error: "Could not check availability for that storage window.",
+          detail: e.message || String(e),
+        },
+      };
+    }
+    if (held >= Number(schedule.capacity)) {
+      return {
+        ok: false,
+        status: 409,
+        response: {
+          error: "That storage window is full. Please choose another one.",
+          detail: `${held} of ${schedule.capacity} spots taken.`,
+        },
+      };
+    }
+  }
+
+  // Which day inside the window's pickup range this student gets collected on.
+  const { start, end } = pickupRange(schedule);
+  const openDays = selectablePickupDays(schedule);
+
+  if (openDays.length === 0) {
+    return {
+      ok: false,
+      status: 409,
+      response: {
+        error: "That storage window's pickup days have passed. Please choose another one.",
+        detail: `Pickup range ${start}..${end} is entirely in the past.`,
+      },
+    };
+  }
+
+  // A single-day window has nothing to choose — take its own date.
+  if (start === end) {
+    return { ok: true, window: schedule, pickupDate: start };
+  }
+
+  const chosen = toISODate(bookingData.pickupDate ?? bookingData.pickup_date);
+  if (!chosen) {
+    return {
+      ok: false,
+      status: 400,
+      response: {
+        error: "Please choose the day you want to be collected.",
+        detail: `bookingData.pickupDate is required for windows with a pickup range (${start}..${end}).`,
+      },
+    };
+  }
+  if (!openDays.includes(chosen)) {
+    return {
+      ok: false,
+      status: 409,
+      response: {
+        error: "That pickup day is no longer available. Please choose another one.",
+        detail: `${chosen} is outside the open pickup days (${openDays[0]}..${openDays[openDays.length - 1]}).`,
+      },
+    };
+  }
+
+  return { ok: true, window: schedule, pickupDate: chosen };
+}
+
 // ─── Initiate Storage Payment (Hubtel) ────────────────────────────────────────
 
 const initiateStoragePayment = async (req, res) => {
@@ -84,7 +281,6 @@ const initiateStoragePayment = async (req, res) => {
       email,
       phone,
       items,
-      startDate,
       transportRef,
       promoCode,
       discount,
@@ -108,6 +304,15 @@ const initiateStoragePayment = async (req, res) => {
       });
     }
 
+    // Delivery comes from the chosen window, never from the client. The pickup
+    // day is the student's pick, but only from the days that window publishes.
+    const resolved = await resolveStorageWindow(bookingData, clientReference);
+    if (!resolved.ok) {
+      return res.status(resolved.status).json(resolved.response);
+    }
+    const storageWindow = resolved.window;
+    const pickupDay = resolved.pickupDate;
+
     // Persist a pending storage booking
     const { error: upsertErr } = await supabase.from("storage_bookings").upsert({
       id: clientReference,
@@ -116,7 +321,13 @@ const initiateStoragePayment = async (req, res) => {
       email: email || "",
       phone: phone || "",
       items: items || [],
-      start_date: startDate || new Date().toISOString(),
+      schedule_id: storageWindow.id,
+      schedule_name: storageWindow.name,
+      pickup_date: pickupDay,
+      delivery_date: toISODate(storageWindow.delivery_date),
+      dates_overridden: false,
+      // Legacy column, kept in step with the pickup date for old reports.
+      start_date: pickupDay,
       total_amount: totalAmount,
       promo_code: promoCode || null,
       discount: discount != null && discount !== "" ? Number(discount) : null,
@@ -348,6 +559,10 @@ const getStoragePaymentStatus = async (req, res) => {
         phone: booking.phone,
         items: booking.items,
         start_date: booking.start_date,
+        schedule_id: booking.schedule_id,
+        schedule_name: booking.schedule_name,
+        pickup_date: booking.pickup_date,
+        delivery_date: booking.delivery_date,
         transport_ref: booking.transport_ref,
         hall_name: booking.hall_name,
         room_number: booking.room_number,
@@ -384,6 +599,92 @@ const updateStorageBookingStatus = async (req, res) => {
   }
 };
 
+// ─── Update Storage Booking Dates (Admin override) ────────────────────────────
+
+/**
+ * Ops escape hatch: move one booking off its window's dates — a student who
+ * missed collection, a van that ran late. The window itself is untouched.
+ * Pass resetToSchedule to snap the booking back to its window instead.
+ */
+const updateStorageBookingDates = async (req, res) => {
+  const { id } = req.params;
+  const { pickupDate, deliveryDate, resetToSchedule } = req.body || {};
+
+  try {
+    const { data: booking, error: readErr } = await supabase
+      .from("storage_bookings")
+      .select("*")
+      .eq("id", id)
+      .single();
+
+    if (readErr || !booking) {
+      return res.status(404).json({ error: "Storage booking not found." });
+    }
+
+    let pickup;
+    let delivery;
+    let overridden;
+
+    if (resetToSchedule) {
+      if (!booking.schedule_id) {
+        return res.status(400).json({
+          error: "This booking is not linked to a storage window.",
+        });
+      }
+      const { data: schedule, error: schedErr } = await supabase
+        .from("storage_schedules")
+        .select("*")
+        .eq("id", booking.schedule_id)
+        .single();
+
+      if (schedErr || !schedule) {
+        return res.status(404).json({ error: "That storage window no longer exists." });
+      }
+      // Snapping back to the window must not throw away the day the student
+      // picked, so keep it whenever it still falls inside the pickup range.
+      const { start, end } = pickupRange(schedule);
+      const current = toISODate(booking.pickup_date);
+      pickup = current && current >= start && current <= end ? current : start;
+      delivery = toISODate(schedule.delivery_date);
+      overridden = false;
+    } else {
+      pickup = toISODate(pickupDate);
+      delivery = toISODate(deliveryDate);
+
+      if (!pickup) {
+        return res.status(400).json({ error: "A valid pickup date is required." });
+      }
+      if (delivery && delivery <= pickup) {
+        return res.status(400).json({
+          error: "Delivery date must be after the pickup date.",
+        });
+      }
+      overridden = true;
+    }
+
+    const { error } = await supabase
+      .from("storage_bookings")
+      .update({
+        pickup_date: pickup,
+        delivery_date: delivery || null,
+        dates_overridden: overridden,
+        start_date: pickup,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", id);
+
+    if (error) throw error;
+
+    return res.status(200).json({
+      success: true,
+      data: { pickup_date: pickup, delivery_date: delivery, dates_overridden: overridden },
+    });
+  } catch (error) {
+    console.error("Error updating storage booking dates:", error.message);
+    return res.status(500).json({ error: "Failed to update booking dates." });
+  }
+};
+
 module.exports = {
   uploadImage,
   deleteImage,
@@ -391,4 +692,5 @@ module.exports = {
   handleStorageCallback,
   getStoragePaymentStatus,
   updateStorageBookingStatus,
+  updateStorageBookingDates,
 };
