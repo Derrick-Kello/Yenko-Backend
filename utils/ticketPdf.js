@@ -11,13 +11,13 @@ const PDFDocument = require("pdfkit");
 const QRCode = require("qrcode");
 
 const colors = {
-  // UniGo brand teal (matches the site palette in frontend/unigo-site/src/index.css)
-  darkBlue: "#0A3B44",
-  lightBlue: "#00A9C4",
-  yellow: "#fbbf24",
+  // UniGo royal blue and orange (matches frontend/unigo-site/src/index.css)
+  darkBlue: "#102A5E",
+  lightBlue: "#FF8A3D",
+  yellow: "#FF8A3D", // accent on blue; kept the old key so every call site stays put
   white: "#ffffff",
-  gray: "#6b7280",
-  lightGray: "#e5e7eb",
+  gray: "#4A67A6",
+  lightGray: "#E3EAF6",
   black: "#000000",
 };
 
