@@ -28,6 +28,7 @@ const EVENT = {
   // Emailing happens after the webhook has already returned, so its outcome is
   // recorded separately — a failed email never means a failed booking.
   TICKET_EMAILED: "ticket.emailed",
+  TICKET_REGENERATED: "ticket.regenerated",
   TICKET_EMAIL_FAILED: "ticket.email_failed",
 };
 

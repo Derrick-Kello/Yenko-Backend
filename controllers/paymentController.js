@@ -615,7 +615,8 @@ const getPaymentStatus = async (req, res) => {
       return res.status(404).json({ success: false, message: "Booking not found." });
     }
 
-    if (booking.status === "pending") {
+    // Expired rows are revived by a late payment, so they get the same Hubtel check.
+    if (booking.status === "pending" || booking.status === "expired") {
       const forceFresh =
         req.query.fresh === "1" || req.query.fresh === "true" || req.query.sync === "1" || req.query.sync === "true";
       if (forceFresh) lastHubtelStatusPoll.delete(reference);
@@ -710,6 +711,26 @@ const getTransactionStatus = async (req, res) => {
  * The reference is the bearer token here — the same assumption the site already
  * makes, since `/booking?ref=…` shows the full booking to anyone with the link.
  */
+/** Build the PDF for paid rows and send it as a download. */
+async function sendTicketPdf(res, paidRows, reference, extraHeaders = {}) {
+  const partner = await loadPartnerForBooking(paidRows[0].partner_id);
+  const { data: bus } = await supabase
+    .from("buses")
+    .select("name, type, pickup_date")
+    .eq("id", paidRows[0].bus_id)
+    .maybeSingle();
+  const pdf = await buildTicketPdf(ticketFromBookingRows(paidRows, { channelName: partner?.name || null, bus }));
+
+  const filename = `unigo-ticket-${paidRows[0].partner_ref || reference}.pdf`;
+  for (const [k, v] of Object.entries(extraHeaders)) res.setHeader(k, v);
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Length", pdf.length);
+  res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+  return res.status(200).end(pdf);
+}
+
+const isPaidRow = (row) => String(row.status).toLowerCase() === "success";
+
 const getTicketPdf = async (req, res) => {
   const { reference } = req.params;
   if (!reference) {
@@ -722,7 +743,7 @@ const getTicketPdf = async (req, res) => {
       return res.status(404).json({ success: false, error: "Booking not found." });
     }
 
-    const paidRows = rows.filter((row) => String(row.status).toLowerCase() === "success");
+    const paidRows = rows.filter(isPaidRow);
     if (paidRows.length === 0) {
       return res.status(409).json({
         success: false,
@@ -730,26 +751,130 @@ const getTicketPdf = async (req, res) => {
       });
     }
 
-    const partner = await loadPartnerForBooking(paidRows[0].partner_id);
-    const { data: bus } = await supabase
-      .from("buses")
-      .select("name, type, pickup_date")
-      .eq("id", paidRows[0].bus_id)
-      .maybeSingle();
-    const pdf = await buildTicketPdf(
-      ticketFromBookingRows(paidRows, { channelName: partner?.name || null, bus })
-    );
-
-    const filename = `unigo-ticket-${paidRows[0].partner_ref || reference}.pdf`;
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Length", pdf.length);
-    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-    return res.status(200).end(pdf);
+    return await sendTicketPdf(res, paidRows, reference);
   } catch (error) {
     console.error("Ticket PDF error:", error.message);
     return res.status(500).json({ success: false, error: "Could not generate the ticket." });
   }
 };
+
+// ─── Regenerate ticket (dashboard only) ──────────────────────────────────────
+
+const MAX_TICKET_REGENERATIONS = 2;
+
+/**
+ * POST /api/payment/ticket/:reference/regenerate
+ *
+ * For the owner to reissue a ticket a passenger never received. Needs a signed-in
+ * dashboard session (Supabase access token as Bearer). Checks Hubtel first, so a
+ * payment that never got confirmed is confirmed here, then hands back the PDF.
+ * Capped at MAX_TICKET_REGENERATIONS per booking.
+ */
+const regenerateTicket = async (req, res) => {
+  const { reference } = req.params;
+  const token = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+  if (!token) {
+    return res.status(401).json({ success: false, error: "Sign in to the dashboard to regenerate tickets." });
+  }
+
+  try {
+    const { data: auth, error: authErr } = await supabase.auth.getUser(token);
+    if (authErr || !auth?.user) {
+      return res.status(401).json({ success: false, error: "Your dashboard session has expired. Sign in again." });
+    }
+
+    let rows = await resolveBookingRows(reference);
+    if (rows.length === 0) {
+      return res.status(404).json({ success: false, error: "Booking not found." });
+    }
+
+    if (!rows.some(isPaidRow)) {
+      await maybeSyncPendingBusBookingWithHubtel(rows[0].group_ref || rows[0].id, { force: true });
+      rows = await resolveBookingRows(reference);
+    }
+    const paidRows = rows.filter(isPaidRow);
+    if (paidRows.length === 0) {
+      return res.status(409).json({
+        success: false,
+        error: "Hubtel has not confirmed payment for this booking, so there is no ticket to issue.",
+      });
+    }
+
+    // The count lives on the first row of the payment; the conditional update
+    // stops two quick clicks from both getting through on the last allowance.
+    const first = paidRows[0];
+    const used = Number(first.ticket_regenerations) || 0;
+    if (used >= MAX_TICKET_REGENERATIONS) {
+      return res.status(429).json({
+        success: false,
+        error: `This ticket has already been regenerated ${MAX_TICKET_REGENERATIONS} times.`,
+        regenerationsLeft: 0,
+      });
+    }
+
+    const { data: claimed, error: claimErr } = await supabase
+      .from("bookings")
+      .update({ ticket_regenerations: used + 1 })
+      .eq("id", first.id)
+      .eq("ticket_regenerations", used)
+      .select("id");
+    if (claimErr) {
+      console.error("Ticket regeneration count error:", claimErr.message);
+      return res.status(500).json({
+        success: false,
+        error: /ticket_regenerations/.test(claimErr.message)
+          ? "Run supabase-migration-ticket-regenerations.sql in Supabase first."
+          : "Could not record the regeneration.",
+      });
+    }
+    if (!claimed || claimed.length === 0) {
+      return res.status(409).json({ success: false, error: "Someone just regenerated this ticket. Refresh and try again." });
+    }
+
+    const left = MAX_TICKET_REGENERATIONS - (used + 1);
+    await logBookingEvent({
+      reference: first.group_ref || first.id,
+      bookingId: first.id,
+      busId: first.bus_id,
+      type: EVENT.TICKET_REGENERATED,
+      channel: first.source || "unigo",
+      actor: auth.user.email || "dashboard",
+      message: `Ticket regenerated from the dashboard (${used + 1} of ${MAX_TICKET_REGENERATIONS}).`,
+      meta: { regenerationsLeft: left },
+    });
+
+    return await sendTicketPdf(res, paidRows, reference, { "X-Regenerations-Left": String(left) });
+  } catch (error) {
+    console.error("Ticket regeneration error:", error.message);
+    return res.status(500).json({ success: false, error: "Could not regenerate the ticket." });
+  }
+};
+
+// ─── Safety net: confirm paid bookings Hubtel never told us about ────────────
+
+/**
+ * Hubtel's webhook can fail to arrive (a wrong callback URL after a redeploy,
+ * an outage). Re-check every unconfirmed booking from the last day so a
+ * passenger who paid gets their seat and ticket without anyone noticing.
+ */
+async function syncRecentUnpaidBookings() {
+  try {
+    const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const { data, error } = await supabase
+      .from("bookings")
+      .select("id, group_ref")
+      .in("status", ["pending", "expired"])
+      .gte("created_at", since)
+      .limit(200);
+    if (error) throw error;
+    const refs = [...new Set((data || []).map((r) => r.group_ref || r.id))];
+    for (const ref of refs) {
+      await maybeSyncPendingBusBookingWithHubtel(ref, { force: true });
+    }
+  } catch (err) {
+    console.warn("Unpaid booking sweep failed:", err.message);
+  }
+}
 
 async function validate100PercentPromo(promoCode) {
   const code = promoCode != null ? String(promoCode).trim().toUpperCase() : "";
@@ -885,6 +1010,8 @@ module.exports = {
   getPaymentStatus,
   getTransactionStatus,
   getTicketPdf,
+  regenerateTicket,
+  syncRecentUnpaidBookings,
   // Shared with the partner API so both channels use one Hubtel integration.
   applyBusBookingPaid,
   maybeSyncPendingBusBookingWithHubtel,

@@ -20,6 +20,7 @@ app.use(
     origin: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
+    exposedHeaders: ["X-Regenerations-Left"],
   })
 );
 
@@ -88,6 +89,10 @@ app.use((err, req, res, _next) => {
 process.on("unhandledRejection", (reason) => {
   console.error("Unhandled promise rejection:", reason);
 });
+
+// Every 5 minutes, confirm paid bookings whose Hubtel callback never arrived.
+setInterval(paymentController.syncRecentUnpaidBookings, 5 * 60 * 1000);
+setTimeout(paymentController.syncRecentUnpaidBookings, 30 * 1000);
 
 const PORT = process.env.PORT || 5001;
 app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
